@@ -9438,9 +9438,13 @@ async function _processGmailHistory(slug,newHistoryId){
     // as it does here. Those should still become real tickets.
     const blockList=(db.emailTicketing?.senderBlocklist||'').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
     const selfAddr=(oauth.email||'').toLowerCase();
+    let needCatchUp=false;
     for(const msgId of msgIds){
       try{
-        const meta=await gmail.users.messages.get({userId:'me',id:msgId,format:'metadata',metadataHeaders:['From']});
+        const metaR=await GmailFetch.fetchWithRetry(()=>gmail.users.messages.get({userId:'me',id:msgId,format:'metadata',metadataHeaders:['From']}));
+        if(metaR.gone){console.log(`[GmailPush] ${slug}: message ${msgId} no longer exists (deleted or moved before it could be read), skipped`);continue;}
+        if(metaR.failed){if(metaR.transient){needCatchUp=true;console.error(`[GmailPush] ${slug}: could not read message ${msgId} after retries (${metaR.error.message}), a catch-up will run`);}else console.error('[GmailPush] Message fetch error:',metaR.error.message);continue;}
+        const meta=metaR.value;
         const fromHeader=(meta.data.payload?.headers||[]).find(h=>h.name==='From');
         const fromLow=(fromHeader?.value||'').toLowerCase();
         const isSelf=selfAddr&&fromLow.includes(selfAddr)&&fromLow.includes('resolvo monitor');
@@ -9449,7 +9453,10 @@ async function _processGmailHistory(slug,newHistoryId){
           console.log(`[GmailPush] ${slug}: skipped self/blocklisted sender (metadata-only, no raw fetch): ${fromHeader?.value||'unknown'}`);
           continue;
         }
-        const msgData=await gmail.users.messages.get({userId:'me',id:msgId,format:'raw'});
+        const rawR=await GmailFetch.fetchWithRetry(()=>gmail.users.messages.get({userId:'me',id:msgId,format:'raw'}));
+        if(rawR.gone){console.log(`[GmailPush] ${slug}: message ${msgId} no longer exists, skipped`);continue;}
+        if(rawR.failed){if(rawR.transient){needCatchUp=true;console.error(`[GmailPush] ${slug}: could not read message ${msgId} after retries (${rawR.error.message}), a catch-up will run`);}else console.error('[GmailPush] Message fetch error:',rawR.error.message);continue;}
+        const msgData=rawR.value;
         const raw=Buffer.from(msgData.data.raw,'base64url').toString('utf-8');
         const parsed=await simpleParser(raw);
         if(parsed.messageId&&processedSet.has(parsed.messageId))continue;
@@ -9470,7 +9477,10 @@ async function _processGmailHistory(slug,newHistoryId){
     // Advance historyId cursor
     const d2=readBrandDB(slug);
     if(d2.emailTicketing?.gmailOAuth)d2.emailTicketing.gmailOAuth.historyId=newHistoryId;
+    // a message Gmail would not give us after several tries is not skipped for good: the one-time catch-up (same as when the history has expired) picks it up from the mailbox
+    if(needCatchUp&&d2.emailTicketing)d2.emailTicketing.lastUID=0;
     writeBrandDB(slug,d2);
+    if(needCatchUp)try{startEmailPoller(slug);}catch(e2){console.error('[GmailPush] catch-up could not start:',e2.message);}
   }catch(e){
     // historyId too old — full reseed via IMAP as fallback
     if(e.code===404||String(e.message).includes('historyId')){
@@ -9539,6 +9549,7 @@ async function sendGmailApiReply(slug,ticket,subject,html,text){
 // _deliverEmailReply says what really happened ({ok,via} or {ok:false,error}); _recordDelivery writes that onto the message so the screen
 // shows Sent or Not delivered (with Retry). A reply is never shown as sent unless the provider accepted it.
 const ImportLib=require('./lib/ticket-import');
+const GmailFetch=require('./lib/gmail-fetch');
 const _IMPORT_MAX_ROWS=20000,_IMPORT_BATCH=500,_importState=new Map();
 function _kvGet(slug,key){try{const r=_openDB(slug).prepare('SELECT value FROM kv WHERE key=?').get(key);return r?JSON.parse(r.value):null;}catch(e){return null;}}
 function _kvSet(slug,key,val){_openDB(slug).prepare('INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,JSON.stringify(val));}
