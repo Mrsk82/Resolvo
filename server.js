@@ -2844,13 +2844,15 @@ app.post('/api/call',async(req,res)=>{
       const key=String(updateKey||'').replace(/[^\w-]/g,'').slice(0,30);if(!key)return{success:false,error:'Missing update key.'};
       if(!Array.isArray(ids)||!ids.length||ids.length>20)return{success:false,error:'Send to between 1 and 20 tickets at a time.'};
       const st=_kvGet(slug,'liveIncidents')||{},s=st[String(id)];if(!s)return{success:false,error:'That incident is no longer there.'};
-      s.updates=s.updates||[];let u=s.updates.find(x=>x.key===key);
-      if(!u){if(s.updates.length>=10)return{success:false,error:'Ten updates have already been sent for this incident.'};u={key,at:new Date().toISOString(),by:su.email,byName:su.name||su.email,message:text.slice(0,200),sent:0,failed:0,sentIds:[]};s.updates.push(u);}
+      s.updates=s.updates||[];let u=s.updates.find(x=>x.key===key);const isNew=!u;
+      if(!u){if(s.updates.length>=10)return{success:false,error:'Ten updates have already been sent for this incident.'};u={key,at:new Date().toISOString(),by:su.email,byName:su.name||su.email,message:text.slice(0,200),sent:0,failed:0,sentIds:[]};}
       if(u.sent+u.failed+ids.length>100)return{success:false,error:'An update goes to at most 100 customers.'};
+      const told=new Set();s.updates.forEach(x=>(x.sentIds||[]).forEach(i=>told.add(i)));   // anyone already told by ANY update of this incident is never emailed again
       const brand=(readOwner().brands||[]).find(b=>b.slug===slug)||{},results=[],db0=rDB();
       for(const tid of ids){
         const t=(db0.tickets||[]).find(x=>x.id===tid);
-        if(!(s.ids||[]).includes(tid)||!t||t.imported||['resolved','closed'].includes(t.status)||t.channel==='listening'){results.push({id:tid,status:'skipped'});continue;}
+        if(!(s.ids||[]).includes(tid)||!t||t.imported||['resolved','closed'].includes(t.status)||t.channel==='listening'||t.isSample||!t.from){results.push({id:tid,status:'skipped'});continue;}
+        if(told.has(tid)&&!u.sentIds.includes(tid)){results.push({id:tid,status:'skipped',reason:'already told'});continue;}
         const first=String(t.fromName||'').trim().split(/\s+/)[0],body=text.replace(/\{name\}/g,first&&!first.includes('@')?first:'there').replace(/\{agent\}/g,su.name||su.email).replace(/\{brand\}/g,brand.name||'Support').replace(/\{topic\}/g,String(s.title||'').toLowerCase());
         try{
           const r=await aH.replyToTicket(tid,body,false,'inc-'+String(id).replace(/[^\w-]/g,'')+'-'+key+'-'+tid);
@@ -2859,12 +2861,15 @@ app.post('/api/call',async(req,res)=>{
           else{results.push({id:tid,status:'failed',reason:String((r&&(r.warning||r.error))||'not delivered').slice(0,120)});u.failed++;}
         }catch(e){results.push({id:tid,status:'failed',reason:String(e.message).slice(0,120)});u.failed++;}
       }
-      _kvSet(slug,'liveIncidents',st);_incCache.delete(slug);
+      // save ONLY this update into the latest record: other supervisors may have acknowledged or closed the incident, or the 15-second refresh may have saved new numbers, while the emails were going out
+      const st2=_kvGet(slug,'liveIncidents')||{},s2=st2[String(id)];
+      if(s2){s2.updates=s2.updates||[];const k=s2.updates.findIndex(x=>x.key===key);if(k>=0){const o=s2.updates[k];u.sentIds=Array.from(new Set([...(o.sentIds||[]),...u.sentIds]));s2.updates[k]=u;}else if(isNew&&s2.updates.length<10)s2.updates.push(u);_kvSet(slug,'liveIncidents',st2);}
+      _incCache.delete(slug);
       return{success:true,results,sent:results.filter(x=>x.status==='sent').length,failed:results.filter(x=>x.status==='failed').length,skipped:results.filter(x=>x.status==='skipped').length};
     },
-    getLiveSla:()=>{const g=_liveGate();if(g)return g;return{success:true,..._liveSla(rDB())};},
+    getLiveSla:()=>{const g=_liveGate();if(g)return g;return{success:true,..._memo(slug,'sla',+process.env.LIVE_CACHE_MS||8000,()=>_liveSla(rDB()))};},
     getLiveChannels:()=>{const g=_liveGate();if(g)return g;return{success:true,at:new Date().toISOString(),channels:_liveChannels(rDB(),slug)};},
-    getLiveFeed:(since)=>{const g=_liveGate();if(g)return g;const ms=Date.parse(since);return{success:true,..._liveFeed(rDB(),slug,isNaN(ms)?Date.now()-3*3600000:Math.max(ms,Date.now()-48*3600000))};},
+    getLiveFeed:(since)=>{const g=_liveGate();if(g)return g;const ms=Date.parse(since),from=isNaN(ms)?Date.now()-3*3600000:Math.max(ms,Date.now()-48*3600000),all=_memo(slug,'feed',+process.env.LIVE_CACHE_MS||8000,()=>_liveFeed(rDB(),slug,Date.now()-48*3600000));return{success:true,now:all.now,events:all.events.filter(e=>Date.parse(e.at)>from)};},
     getLiveForecast:()=>{const g=_liveGate();if(g)return g;return{success:true,..._liveForecast(rDB())};},
     // every signed-in person, but only while the pilot is on
     getMyDay:()=>{if(!_inboxPlusOn(slug))return{success:false,off:true,error:'My day is not switched on for this workspace.'};return _liveMyDay(rDB(),su.email,su.name||su.email);},
@@ -7186,9 +7191,10 @@ app.get('/wall/:slug/:token',(req,res)=>{
 app.get('/api/wall/:slug/:token',(req,res)=>{
   res.setHeader('Cache-Control','no-store');res.setHeader('X-Robots-Tag','noindex');
   if(_wallLimited(req.ip||''))return res.status(429).json({success:false,error:'Too many requests.'});
-  const f=_wallFind(req.params.slug,req.params.token);if(!f)return res.status(404).json({success:false,error:'This link is not valid.'});
+  let f=null;try{f=_wallFind(req.params.slug,req.params.token);}catch(e){f=null;}
+  if(!f)return res.status(404).json({success:false,error:'This link is not valid.'});
   try{
-    const now=Date.now();if(!f.hit.lastSeen||now-Date.parse(f.hit.lastSeen)>60000){f.hit.lastSeen=new Date(now).toISOString();_kvSet(req.params.slug,'wallboardLinks',f.links);}
+    const now=Date.now();if(!f.hit.lastSeen||now-Date.parse(f.hit.lastSeen)>60000){const fresh=_kvGet(req.params.slug,'wallboardLinks')||[],row=fresh.find(l=>l.id===f.hit.id);if(row){row.lastSeen=new Date(now).toISOString();_kvSet(req.params.slug,'wallboardLinks',fresh);}}
     res.json({success:true,...(_liveWallData(req.params.slug,f.brand.name))});
   }catch(e){console.error('[Wall]',e.message);res.status(500).json({success:false,error:'Could not load.'});}
 });
@@ -9555,6 +9561,7 @@ function _liveCompute(slug,force,team){
   if(!force&&c&&Date.now()-c.at<(+process.env.LIVE_CACHE_MS||8000))return c.data;   // 8 s, so many supervisors share one calculation
   const db=readBrandDB(slug),data=_liveBuild(db,slug,team);
   try{_liveExtras(db,slug,data);}catch(e){console.error('[Live] extras:',e.message);}
+  if(_liveCache.size>300)_liveCache.clear();
   _liveCache.set(key,{at:Date.now(),data});return data;
 }
 // what is added to the board: incidents, channel health (both raise alerts), and the trend lines
@@ -9587,7 +9594,8 @@ function _incTerms(t){
   }
   return out;
 }
-const _incBase=new Map(),_incCache=new Map();
+const _incBase=new Map(),_incCache=new Map(),_memoC=new Map();
+function _memo(slug,key,ms,fn){const k=slug+'|'+key,h=_memoC.get(k);if(h&&Date.now()-h.at<ms)return h.v;const v=fn();if(_memoC.size>300)_memoC.clear();_memoC.set(k,{at:Date.now(),v});return v;}
 function _incBaseline(db,slug,now){
   const c=_incBase.get(slug);if(c&&now-c.at<600000)return c.df;
   const df=new Map(),from=now-7*86400000,to=now-3*3600000;
@@ -9617,8 +9625,12 @@ function _liveIncidents(slug,db){
   const cfg=_liveConfig(db),now=Date.now(),IST=5.5*3600000,st=_kvGet(slug,'liveIncidents')||{};let changed=false;
   const found=_liveIncidentScan(db,slug,cfg),seen=new Set(),day=new Date(now+IST).toISOString().slice(0,10);
   const active=[],recentStill=[];
+  const used=new Set();
   found.forEach(f=>{
-    const id='INC-'+crypto.createHash('sha1').update(f.key+'|'+day).digest('hex').slice(0,8).toUpperCase();seen.add(id);
+    const fids=new Set(f.items.map(x=>x.t.id));let id=null,best=0;
+    Object.keys(st).forEach(k=>{if(used.has(k))return;const s0=st[k],ids0=s0.ids||[];if(!ids0.length)return;let n=0;ids0.forEach(x=>{if(fids.has(x))n++;});if(n>=3&&n/Math.min(ids0.length,fids.size)>=0.5&&n>best){best=n;id=k;}});
+    if(!id)id='INC-'+crypto.createHash('sha1').update(f.key+'|'+f.items[0].t.id).digest('hex').slice(0,8).toUpperCase();
+    used.add(id);seen.add(id);
     let s=st[id];if(!s){s=st[id]={status:'open',firstSeen:new Date(f.firstAt).toISOString(),notified:false,updates:[]};}
     if(s.status==='resolved'&&now-Date.parse(s.resolvedAt)>60*60000){s.status='open';s.notified=false;s.reopened=(s.reopened||0)+1;}
     if(s.status==='ended')s.status='open';
@@ -9642,7 +9654,8 @@ function _incDraft(title){return 'Hi {name},\n\nWe are aware that some customers
 
 // ── Channel health: when did each way customers reach us last write, and is anything failing? ─────────────────────────────
 const _CH_LABEL={email:'Email',whatsapp:'WhatsApp',widget:'Web widget',sms:'SMS',instagram:'Instagram',facebook:'Facebook',telegram:'Telegram',web:'Website form',call:'Calls'};
-function _liveChannels(db,slug){
+function _liveChannels(db,slug){return _memo(slug,'channels',process.env.LIVE_CACHE_MS?+process.env.LIVE_CACHE_MS:30000,()=>_liveChannelsRaw(db,slug));}
+function _liveChannelsRaw(db,slug){
   const now=Date.now(),IST=5.5*3600000,hr=3600000,by={};
   const slot=ch=>by[ch]||(by[ch]={last:0,c1:0,c24:0,c7:0,hod:new Array(24).fill(0),failed:0});
   (db.tickets||[]).forEach(t=>{
@@ -9676,10 +9689,10 @@ function _liveSla(db){
   (db.tickets||[]).forEach(t=>{
     if(t.imported||_ticketIsPromo(t)||_isArchived(t)||['resolved','closed'].includes(t.status)||(t.snoozedUntil&&Date.parse(t.snoozedUntil)>now))return;
     let i;try{i=getTicketSLAInfo(db,t);}catch(e){return;}if(!i||i.slaHoursRemaining==null||!i.slaDeadline)return;
-    const rem=Math.round(i.slaHoursRemaining*60);if(i.slaBreached)breached++;else if(rem<=30)w30++;else if(rem<=120)w120++;
-    out.push({id:t.id,subject:String(t.subject||'(No subject)').slice(0,100),from:t.fromName||t.from,assignedTo:t.assignedTo||'',priority:t.priority,deadline:new Date(i.slaDeadline).toISOString(),remainingMin:rem,breached:!!i.slaBreached,paused:!!t.slaPaused});
+    const rem=Math.round(i.slaHoursRemaining*60),paused=!!t.slaPaused;if(!paused){if(i.slaBreached)breached++;else if(rem<=30)w30++;else if(rem<=120)w120++;}
+    out.push({id:t.id,subject:String(t.subject||'(No subject)').slice(0,100),from:t.fromName||t.from,assignedTo:t.assignedTo||'',priority:t.priority,deadline:new Date(i.slaDeadline).toISOString(),remainingMin:rem,breached:!paused&&!!i.slaBreached,paused});
   });
-  out.sort((a,b)=>a.remainingMin-b.remainingMin);
+  out.sort((a,b)=>(a.paused-b.paused)||a.remainingMin-b.remainingMin);
   return{at:new Date().toISOString(),counts:{breached,within30:w30,within120:w120,total:out.length},tickets:out.slice(0,60)};
 }
 
@@ -9697,7 +9710,7 @@ function _liveFeed(db,slug,since){
       else if(m.type==='incoming'&&i>0)push('customer',ms,(t.fromName||t.from)+' wrote back: '+subj,{ticketId:tid});});
     (t.timeline||[]).forEach(e=>{const ms=Date.parse(e.at);if(isNaN(ms)||!['assigned','status_changed','priority_changed','escalated'].includes(e.event))return;
       push(e.event==='assigned'?'assigned':e.event==='escalated'?'escalated':'status',ms,(e.byName||who(e.by))+': '+String(e.detail||e.event).slice(0,70)+' ('+subj+')',{ticketId:tid,by:e.byName||who(e.by)});});
-    if(!['resolved','closed'].includes(t.status)){try{const i=getTicketSLAInfo(db,t);if(i&&i.slaBreached&&i.slaDeadline)push('sla',+i.slaDeadline,'Past SLA: '+subj,{ticketId:tid});}catch(e){}}
+    if(!['resolved','closed'].includes(t.status)){try{const i=getTicketSLAInfo(db,t);if(i&&i.slaBreached&&i.slaDeadline&&!isNaN(Date.parse(i.slaDeadline)))push('sla',Date.parse(i.slaDeadline),'Past SLA: '+subj,{ticketId:tid});}catch(e){}}
   });
   (db.nudges||[]).forEach(n=>push('nudge',Date.parse(n.at),n.fromName+' nudged '+who(n.to)+': '+String(n.message).slice(0,70),{}));
   const st=_kvGet(slug,'liveIncidents')||{};Object.keys(st).forEach(id=>{const s=st[id];push('incident',Date.parse(s.firstSeen),'Incident spotted: '+(s.title||id)+(s.count?' ('+s.count+' customers)':''),{});});
@@ -9747,7 +9760,7 @@ function _liveWallData(slug,brandName){
   const d=_liveCompute(slug,false,'');
   return{brand:brandName||'',at:d.at,waitMin:d.cfg.waitMin,tiles:{waitingFirst:d.tiles.waitingFirst,waitingNow:d.tiles.waitingNow,longestMin:d.tiles.longest?d.tiles.longest.min:null,slaBreached:d.tiles.slaBreached,slaRisk:d.tiles.slaRisk,unassigned:d.tiles.unassigned,arrivals:d.tiles.arrivals,available:d.tiles.available},waitBuckets:d.waitBuckets,
     agents:d.agents.map(a=>({name:String(a.name||'').split(' ')[0].slice(0,20),status:a.onBreak?'break':a.status,open:a.open,max:a.max,pct:a.pct,waiting:a.waiting,flags:[a.awayWithTickets?'away':'',a.overloaded?'full':'',a.quiet?'quiet':''].filter(Boolean)})),
-    alerts:d.alerts.map(a=>({level:a.level,text:a.text})),queue:{state:(d.queue||{}).state||'off',next:d.queue&&d.queue.next?String(d.queue.next.name||'').split(' ')[0].slice(0,20):null},incidents:(d.incidents||[]).map(i=>({title:i.title,count:i.count,sinceMin:i.sinceMin})),channels:(d.channels||[]).map(c=>({label:c.label,state:c.state,quietMin:c.quietMin})),trend:(d.trend||[]).map(x=>({t:x.t,waiting:x.waiting,breached:x.breached}))};
+    alerts:d.alerts.map(a=>{if(/^incident_/.test(a.key||'')){const i=(d.incidents||[]).find(x=>'incident_'+x.id===a.key);return{level:a.level,text:i?'Incident: '+i.count+' customers writing about the same problem':'Incident under way'};}return{level:a.level,text:a.text};}),queue:{state:(d.queue||{}).state||'off',next:d.queue&&d.queue.next?String(d.queue.next.name||'').split(' ')[0].slice(0,20):null},incidents:(d.incidents||[]).map(i=>({title:'Many customers, same problem',count:i.count,sinceMin:i.sinceMin})),channels:(d.channels||[]).map(c=>({label:c.label,state:c.state,quietMin:c.quietMin})),trend:(d.trend||[]).map(x=>({t:x.t,waiting:x.waiting,breached:x.breached}))};
 }
 const _wallRate=new Map();
 function _wallLimited(ip){const now=Date.now(),e=_wallRate.get(ip)||{n:0,at:now};if(now-e.at>60000){e.n=0;e.at=now;}e.n++;_wallRate.set(ip,e);if(_wallRate.size>5000)_wallRate.clear();return e.n>120;}
@@ -9756,7 +9769,7 @@ function _wallFind(slug,token){
   if(!_wallSlugOk(slug)||!/^[a-f0-9]{48}$/.test(String(token||'')))return null;
   const brand=(readOwner().brands||[]).find(b=>b.slug===slug&&b.status==='active');if(!brand||!_inboxPlusOn(slug))return null;
   const h=crypto.createHash('sha256').update(token).digest(),links=_kvGet(slug,'wallboardLinks')||[];
-  const hit=links.find(l=>!l.revokedAt&&l.hash&&crypto.timingSafeEqual(Buffer.from(l.hash,'hex'),h));
+  const hit=links.find(l=>!l.revokedAt&&typeof l.hash==='string'&&l.hash.length===64&&crypto.timingSafeEqual(Buffer.from(l.hash,'hex'),h));
   return hit?{brand,links,hit}:null;
 }
 

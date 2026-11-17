@@ -16,7 +16,7 @@
   function ago(ms) { var s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 5 ? 'just now' : s < 90 ? s + ' s ago' : s < 5400 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago'; }
   function mins(m) { return m == null ? '' : m < 60 ? m + ' min' : m < 1440 ? Math.floor(m / 60) + ' h ' + (m % 60 ? (m % 60) + ' min' : '') : Math.floor(m / 1440) + ' days'; }
   // a live countdown to (or past) a deadline
-  function cd(deadlineMs) { var ms = deadlineMs - Date.now(), late = ms < 0, s = Math.abs(Math.round(ms / 1000)), t = s < 120 ? s + ' s' : s < 7200 ? Math.round(s / 60) + ' min' : Math.floor(s / 3600) + ' h ' + (Math.round(s / 60) % 60) + ' min'; return late ? t + ' late' : 'in ' + t; }
+  function cd(deadlineMs) { var ms = deadlineMs - Date.now(), late = ms < 0, s = Math.abs(Math.round(ms / 1000)), t = s < 120 ? s + ' s' : s < 7200 ? Math.floor(s / 60) + ' min' : Math.floor(s / 3600) + ' h ' + Math.floor((s % 3600) / 60) + ' min'; return late ? t + ' late' : 'in ' + t; }
   function cdClass(deadlineMs) { var m = (deadlineMs - Date.now()) / 60000; return m < 0 ? 'is-late' : m <= 30 ? 'is-soon' : ''; }
   function root() { return document.getElementById('rvlRoot'); }
 
@@ -125,9 +125,11 @@
   function tile(label, value, sub, kind, go, trendKey) { return '<div class="rvl-tile' + (kind ? ' rvl-tile--' + kind : '') + (go ? ' is-go' : '') + '"' + (go ? ' role="button" tabindex="0" data-go="' + go + '" title="Open these in the inbox"' : '') + '><b>' + value + '</b><span>' + esc(label) + '</span>' + (sub ? '<small>' + sub + '</small>' : '') + (trendKey ? spark(trendKey, kind === 'bad') : '') + '</div>'; }
   function draw() {
     var d = S.data, t = d.tiles, cfg = d.cfg;
+    var ae = document.activeElement, busy = !!(ae && (ae.id === 'rvlTeam' || (ae.classList && ae.classList.contains('rvl-give'))));   // do not rebuild a menu while it is in use
     var tb = document.getElementById('rvlToolbar');
-    if (tb) tb.innerHTML = ((d.teams || []).length > 1 ? '<label class="rvl-team">Team <select class="rv-select" id="rvlTeam"><option value="">All teams</option>' + d.teams.map(function (x) { return '<option value="' + esc(x) + '"' + (x === d.team ? ' selected' : '') + '>' + esc(x) + '</option>'; }).join('') + '</select></label>' : '') +
+    if (tb && !busy) tb.innerHTML = ((d.teams || []).length > 1 ? '<label class="rvl-team">Team <select class="rv-select" id="rvlTeam"><option value="">All teams</option>' + d.teams.map(function (x) { return '<option value="' + esc(x) + '"' + (x === d.team ? ' selected' : '') + '>' + esc(x) + '</option>'; }).join('') + '</select></label>' : '') +
       '<span style="flex:1"></span><button type="button" class="rv-btn rv-btn--sm" id="rvlBalance"' + (t.unassigned ? '' : ' disabled') + ' title="Spread the tickets nobody owns over the agents who are available">Auto-balance ' + t.unassigned + ' unassigned</button>';
+    if (busy) { var bb = document.getElementById('rvlBalance'); if (bb) { bb.textContent = 'Auto-balance ' + t.unassigned + ' unassigned'; bb.disabled = !t.unassigned; } }
     var diff = t.arrivals.last60 - t.arrivals.prev60, trend = t.arrivals.prev60 === 0 && t.arrivals.last60 === 0 ? 'same hour yesterday: 0' : (diff === 0 ? 'same as this hour yesterday' : (diff > 0 ? '&#9650; ' + diff + ' more' : '&#9660; ' + (-diff) + ' fewer') + ' than this hour yesterday');
     document.getElementById('rvlTiles').innerHTML =
       tile('waiting for a first reply', t.waitingFirst, t.waitingNow ? t.waitingNow + ' waiting for any reply' : 'nobody is waiting', t.waitingFirst > 0 ? 'warn' : '', 'waiting', 'waiting') +
@@ -140,7 +142,7 @@
     document.getElementById('rvlBuckets').innerHTML = '<div class="rvl-buckets" role="img" aria-label="How long customers have waited: ' + lab.map(function (l, i) { return wb[i] + ' ' + l; }).join(', ') + '"><div class="rvl-buckets__bar">' + wb.map(function (n, i) { return n ? '<i style="width:' + (n / tot * 100) + '%;background:' + col[i] + '"></i>' : ''; }).join('') + '</div><div class="rvl-buckets__key">' + wb.map(function (n, i) { return '<span><i style="background:' + col[i] + '"></i>' + lab[i] + ': <b>' + n + '</b></span>'; }).join('') + '</div></div>';
     var pu = document.getElementById('rvlPulse'); if (pu) pu.innerHTML = roster(d) + nextUp(d);
     document.getElementById('rvlAgents').innerHTML = d.agents.length ? d.agents.map(agentCard).join('') : '<div class="rv-hint">No agents yet. Invite your team in Settings.</div>';
-    document.getElementById('rvlHot').innerHTML = hotList(d);
+    if (!busy) document.getElementById('rvlHot').innerHTML = hotList(d);
   }
   // who is doing what right now: active (acted in the last 5 minutes or has a ticket open on screen), idle, on a break, away
   function roster(d) {
@@ -267,7 +269,7 @@
     var nm = function (e) { if (!e) return '<span class="rv-badge rv-badge--danger">No owner</span>'; var a = ((S.data && S.data.agents) || []).filter(function (x) { return x.email.toLowerCase() === e.toLowerCase(); })[0]; return esc(a ? a.name : e); };
     box.innerHTML = '<div class="rvl-stats"><div><b class="is-late">' + d.counts.breached + '</b><span>already late</span></div><div><b class="is-soon">' + d.counts.within30 + '</b><span>within 30 min</span></div><div><b>' + d.counts.within120 + '</b><span>within 2 hours</span></div><div><b>' + d.counts.total + '</b><span>open with a timer</span></div></div>' +
       (d.tickets.length ? '<div class="rvl-tablewrap"><table class="rvl-table"><thead><tr><th>Time left</th><th>Ticket</th><th>Owner</th><th>Priority</th></tr></thead><tbody>' + d.tickets.map(function (t) {
-        var dl = Date.parse(t.deadline); return '<tr><td><b class="rvl-cd ' + cdClass(dl) + '" data-deadline="' + dl + '">' + cd(dl) + '</b>' + (t.paused ? ' <span class="rv-hint">(paused)</span>' : '') + '</td><td><button type="button" class="rvl-link" data-open="' + esc(t.id) + '"><b>' + esc(t.subject) + '</b></button><div class="rv-hint">' + esc(t.from || '') + '</div></td><td>' + nm(t.assignedTo) + '</td><td>' + esc(t.priority || '') + '</td></tr>';
+        var dl = Date.parse(t.deadline); return '<tr><td>' + (t.paused ? '<b>' + mins(Math.abs(t.remainingMin)) + (t.remainingMin < 0 ? ' over' : ' left') + '</b> <span class="rv-hint">(paused)</span>' : '<b class="rvl-cd ' + cdClass(dl) + '" data-deadline="' + dl + '">' + cd(dl) + '</b>') + '</td><td><button type="button" class="rvl-link" data-open="' + esc(t.id) + '"><b>' + esc(t.subject) + '</b></button><div class="rv-hint">' + esc(t.from || '') + '</div></td><td>' + nm(t.assignedTo) + '</td><td>' + esc(t.priority || '') + '</td></tr>';
       }).join('') + '</tbody></table></div>' : '<div class="rvl-calm">No open ticket has a response-time target running.</div>');
   }
 
@@ -322,7 +324,7 @@
   }
   async function act(btn, fn, a1, a2) { btn.disabled = true; var r = await A().callAsync(fn, a1, a2); if (!r || !r.success) { btn.disabled = false; w.RV.toast((r && r.error) || 'That did not work.', 'error'); return; } load(); loadInc(); }
   async function onChange(e) {
-    if (e.target.id === 'rvlTeam') { S.team = e.target.value; S.data = null; await load(true); return; }
+    if (e.target.id === 'rvlTeam') { S.team = e.target.value; S.data = null; for (var i = 0; i < 40 && S.loading; i++) await new Promise(function (r) { setTimeout(r, 100); }); await load(true); return; }
     var sel = e.target.closest('[data-give]'); if (!sel || !sel.value) return;
     var id = sel.getAttribute('data-give'), who = sel.value; sel.disabled = true;
     var r = await A().callAsync('liveBoardAssign', [id], who);
