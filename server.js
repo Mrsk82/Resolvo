@@ -84,10 +84,15 @@ function _trackError(key,msg){
   if(_recentErrors.length>20)_recentErrors.shift();
 }
 
+// A short permanent record of what happened to the server (alerts, restarts, stops, inbox problems). One line per event in data/platform-events.jsonl, rotated at 1.5 MB.
+const _evPath=()=>require('path').join(__dirname,'data','platform-events.jsonl'),_runMarkPath=()=>require('path').join(__dirname,'data','.running');   // looked up when used: this block sits above the lines that declare fs and path
+function _eventLog(type,title,meta){try{const fs=require('fs'),EVENT_FILE=_evPath();fs.mkdirSync(require('path').dirname(EVENT_FILE),{recursive:true});fs.appendFileSync(EVENT_FILE,JSON.stringify({at:new Date().toISOString(),type,title:String(title).slice(0,240),meta:meta||undefined})+'\n');if(fs.statSync(EVENT_FILE).size>1500000)fs.renameSync(EVENT_FILE,EVENT_FILE+'.1');}catch(e){}}
+function _eventTail(n){const fs=require('fs');n=Math.max(1,Math.min(500,+n||50));const out=[];for(const f of [_evPath(),_evPath()+'.1']){if(out.length>=n)break;try{const lines=fs.readFileSync(f,'utf8').split('\n').filter(Boolean);for(let i=lines.length-1;i>=0&&out.length<n;i--){try{out.push(JSON.parse(lines[i]));}catch(e){}}}catch(e){}}return out;}
 async function sendAlert(type,title,details,extras={}){
   const key=type+':'+title.substring(0,60);
   _trackError(key,title);
   if(!_canAlert(key))return; // rate-limited
+  _eventLog('alert',type+': '+title,{count:_errorCount.get(key)||1});
   _alertCooldown.set(key,Date.now());_saveCooldown();
   const count=_errorCount.get(key)||1;
   const mem=process.memoryUsage();
@@ -148,6 +153,9 @@ process.on('unhandledRejection',async(reason,promise)=>{
     'Promise':String(promise).substring(0,200)
   });
 });
+
+// A clean stop (pm2 restart, deploy, shutdown) is written down and the marker removed; a stop without this is noticed at the next start.
+['SIGTERM','SIGINT'].forEach(sig=>process.on(sig,()=>{try{_eventLog('stop','Server stopped ('+sig+')');require('fs').unlinkSync(_runMarkPath());}catch(e){}process.exit(0);}));
 
 // Layer 2 — Slow request tracker (>4 seconds)
 function monitorReq(req,res,next){
@@ -954,6 +962,12 @@ app.post('/api/invite/:token/accept',async(req,res)=>{
 });
 
 // ── Public status page API ─────────────────────────────────────────────────────
+// For an outside uptime monitor (and scripts/watchdog.sh): 200 when the server answers, can read its data and is not stuck; 503 otherwise. Tells nothing about customers.
+app.get('/healthz',(req,res)=>{
+  res.setHeader('Cache-Control','no-store');const t0=Date.now();
+  setImmediate(()=>{const lag=Date.now()-t0;let dataOk=true;try{readOwner();}catch(e){dataOk=false;}const ok=dataOk&&lag<3000;
+    res.status(ok?200:503).json({ok,uptimeSec:Math.round(process.uptime()),eventLoopLagMs:lag,data:dataOk});});
+});
 app.get('/api/status',(req,res)=>{
   const{brand}=req.query;
   if(!brand)return res.json({success:false,error:'brand query param required'});
@@ -8886,6 +8900,7 @@ function recordPollerFailure(slug, errorMsg) {
   f.lastError = errorMsg;
   f.lastPollAt = now;
   console.warn(`[EmailPoller] Failure #${f.count} for ${slug}: ${errorMsg}`);
+  if (f.count === 1 || f.count === 3) _eventLog('email', 'Reading the inbox failed for ' + slug + (f.count > 1 ? ' (' + f.count + ' times in a row)' : ''), { slug, error: String(errorMsg).slice(0, 160) });
   // Alert owner after 3 consecutive failures, then every 6 hours to avoid spam
   const hoursSinceAlert = (now - f.lastAlertAt) / 3600000;
   if (f.count >= 3 && hoursSinceAlert >= 6) {
@@ -8941,6 +8956,7 @@ function recordPollerSuccess(slug) {
   _pollerFailures[slug].lastPollAt = Date.now();
   if (_pollerFailures[slug] && _pollerFailures[slug].count > 0) {
     console.log(`[EmailTicket] ${slug} recovered after ${_pollerFailures[slug].count} failures — resetting counter`);
+    _eventLog('email', 'Reading the inbox works again for ' + slug, { slug, afterFailures: _pollerFailures[slug].count });
     // Send recovery email if we had previously alerted
     if (_pollerFailures[slug].lastAlertAt > 0) {
       const owner = readOwner();
@@ -10590,8 +10606,10 @@ app.get('/api/owner/system',ownerOnly,(req,res)=>{
   res.json({success:true,uptimeSec:Math.round(process.uptime()),memoryMB:Math.round(mem.rss/1048576),node:process.version,disk,
     backup:{running:_backupRunning,last:_lastBackup||_readBackupStatus(),count:list.length,totalBytes:list.reduce((a,b)=>a+b.bytes,0),newest:list[0]?{name:list[0].name,createdAt:list[0].createdAt,bytes:list[0].bytes}:null,
       list:list.slice(0,20).map(b=>({name:b.name,createdAt:b.createdAt,bytes:b.bytes,packed:b.packed})),history:hist.slice(-30)},
-    senderOn:!!(['true','1','yes'].includes(String(process.env.EMAIL_ENABLED||'').toLowerCase())&&process.env.EMAIL_USER&&process.env.EMAIL_PASS)});
+    senderOn:!!(['true','1','yes'].includes(String(process.env.EMAIL_ENABLED||'').toLowerCase())&&process.env.EMAIL_USER&&process.env.EMAIL_PASS),events:_eventTail(30)});
 });
+if(process.env.NODE_ENV==='test')app.post('/api/owner/channel-watch-now',ownerOnly,(req,res)=>{try{_channelWatch();res.json({success:true});}catch(e){res.json({success:false,error:e.message});}});   // tests only
+app.get('/api/owner/events',ownerOnly,(req,res)=>res.json({success:true,events:_eventTail(req.query.limit)}));
 // Gives a workspace that never activated a fresh 48-hour link. send:false only returns the link, so the owner can pass it on personally.
 app.post('/api/owner/brands/:slug/resend-activation',ownerOnly,async(req,res)=>{
   const owner=readOwner(),b=(owner.brands||[]).find(x=>x.slug===req.params.slug);
@@ -10607,6 +10625,22 @@ app.post('/api/owner/brands/:slug/resend-activation',ownerOnly,async(req,res)=>{
   res.json({success:true,sent:!!sent,link:sent?undefined:link,message:sent?'Activation email sent to '+b.majorAdminEmail:'The email could not be sent. Copy the link and send it yourself.'});
 });
 
+const _chanWatch={};
+function _channelWatch(){
+  const now=Date.now();
+  for(const b of (readOwner().brands||[]).filter(x=>x.status==='active')){
+    try{
+      const db=readBrandDB(b.slug),ch=_liveChannelsRaw(db,b.slug).find(c=>c.channel==='email');
+      if(!ch||!ch.configured)continue;
+      const w=_chanWatch[b.slug]||(_chanWatch[b.slug]={at:0,down:false});
+      if(ch.state==='down'){
+        if(!w.down||now-w.at>6*3600000){w.at=now;w.down=true;
+          _eventLog('email','No email has arrived for '+(b.name||b.slug)+' for '+Math.round(ch.quietMin/60)+' h (usually about '+ch.expected+' would have)',{slug:b.slug});
+          sendAlert('EMAIL','No email received for '+(b.name||b.slug),'No customer email has arrived for '+Math.round(ch.quietMin/60)+' hours, and about '+ch.expected+' would normally have. Check the email connection (Settings, Email) or the Gmail connection.\nWorkspace: '+b.slug,{Quiet:ch.quietMin+' min',Expected:String(ch.expected)});}
+      }else if(w.down&&ch.state!=='down'){w.down=false;_eventLog('email','Email is arriving again for '+(b.name||b.slug),{slug:b.slug});}
+    }catch(e){}
+  }
+}
 function runBackgroundJobs(){
   const cron=require('node-cron');
   try{_scrubOwnerLog();}catch(e){console.error('[Owner] log scrub failed:',e.message);}
@@ -10621,6 +10655,8 @@ function runBackgroundJobs(){
         {'Uptime':Math.round(uptimeSec)+'s','Memory':Math.round(process.memoryUsage().heapUsed/1024/1024)+'MB'});
     }
   });
+  // Email that stops arriving with no error at all (a broken connection, an expired Gmail watch): a workspace whose inbox is much quieter than it normally is at this time of day is reported to the owner, at most once every 6 hours each.
+  cron.schedule('*/30 * * * *',()=>{try{_channelWatch();}catch(e){console.error('[ChannelWatch]',e.message);}});
   // Renew Gmail watch every 6 days (Google expires it after 7)
   cron.schedule('0 2 */6 * *',async()=>{
     try{
@@ -10643,7 +10679,7 @@ function runBackgroundJobs(){
           }
           writeBrandDB(brand.slug,d2);
           console.log(`[GmailPush] Watch renewed for ${brand.slug}`);
-        }catch(e){console.error(`[GmailPush] Watch renewal failed for ${brand.slug}:`,e.message);}
+        }catch(e){console.error(`[GmailPush] Watch renewal failed for ${brand.slug}:`,e.message);_eventLog('email','Gmail push could not be renewed for '+brand.slug+': new mail may stop arriving instantly',{slug:brand.slug,error:String(e.message).slice(0,160)});try{sendAlert('EMAIL','Gmail push renewal failed for '+brand.slug,'The Gmail watch could not be renewed ('+e.message+'). New mail may stop arriving until it is renewed or the inbox is reconnected.');}catch(e2){}}
       }
     }catch(e){console.error('[GmailPush] Watch renewal cron error:',e.message);}
   });
@@ -14020,6 +14056,12 @@ function _retireStaleImap(){
 }
 
 app.listen(PORT,()=>{
+  try{
+    let prev=null;try{prev=JSON.parse(fs.readFileSync(_runMarkPath(),'utf8'));}catch(e){}
+    if(prev)_eventLog('unclean_restart','Started after the server stopped without a clean shutdown (a crash, a forced stop or a reboot)',{previousStart:prev.startedAt,previousPid:prev.pid});
+    _eventLog('start','Server started',{node:process.version,pid:process.pid});
+    fs.writeFileSync(_runMarkPath(),JSON.stringify({pid:process.pid,startedAt:new Date().toISOString()}));
+  }catch(e){}
   _migratePasswords();
   _retireStaleImap();
   const eon=['true','1','yes'].includes(String(process.env.EMAIL_ENABLED||'').toLowerCase());

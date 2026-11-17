@@ -2,7 +2,7 @@
    Everything here reads /api/owner/attention and /api/owner/system; the layout lives in /css/rv-owner.css. */
 (function () {
   'use strict';
-  var showAll = false, showBackups = false, attn = null, sys = null, busy = {};
+  var showAll = false, showBackups = false, showEvents = false, attn = null, sys = null, busy = {};
 
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function tok() { return localStorage.getItem('tt_session_token') || ''; }
@@ -73,7 +73,7 @@
     var d = sys.disk;
     var tile4 = '<div class="rv-os-v ' + (d && d.usedPct >= 85 ? 'bad' : '') + '">' + (d ? d.freeGB + ' GB <span style="font-size:12px;font-weight:600;color:var(--text-dim)">free</span>' : esc(dur(sys.uptimeSec))) + '</div><div class="rv-os-s">' + (d ? 'disk ' + d.usedPct + '% used · ' : '') + 'up ' + esc(dur(sys.uptimeSec)) + ' · memory ' + sys.memoryMB + ' MB<br>Email sender: ' + (sys.senderOn ? '<b style="color:var(--low,#16a34a)">on</b>' : '<b style="color:#e5484d">off</b>') + '</div>';
     var h = '<div class="rv-os"><div class="rv-os-head"><h2>System and backups</h2>'
-      + '<button class="rv-os-btn" data-rvo="toggle-backups">' + (showBackups ? 'Hide backups' : 'All backups') + '</button>'
+      + '<button class="rv-os-btn" data-rvo="toggle-events">' + (showEvents ? 'Hide events' : 'Recent events') + '</button><button class="rv-os-btn" data-rvo="toggle-backups">' + (showBackups ? 'Hide backups' : 'All backups') + '</button>'
       + '<button class="rv-os-btn main" data-rvo="backup-now"' + (b.running || busy.backup ? ' disabled' : '') + '>' + (b.running || busy.backup ? 'Backing up…' : 'Back up now') + '</button></div>'
       + '<div class="rv-os-tiles"><div class="rv-os-tile"><div class="rv-os-k">Last backup</div>' + tile1 + '</div><div class="rv-os-tile"><div class="rv-os-k">Workspaces</div>' + tile2 + '</div><div class="rv-os-tile"><div class="rv-os-k">Backups kept</div>' + tile3 + '</div><div class="rv-os-tile"><div class="rv-os-k">Server</div>' + tile4 + '</div></div>';
     if (showBackups) {
@@ -81,6 +81,12 @@
         return '<div class="rv-os-item"><span class="n">' + esc(x.name) + '</span><span class="d">' + esc(new Date(x.createdAt).toLocaleString()) + ' · ' + esc(size(x.bytes)) + '</span>' + (x.packed ? '<button class="rv-os-btn" data-rvo="download" data-name="' + esc(x.name) + '">Download</button>' : '') + '</div>';
       }).join('') : '<div class="rv-os-item">No backups yet.</div>') + '</div>'
         + '<div class="rv-os-note">Backups hold every workspace, the owner file and the keys. Keep a copy off the server (download one now and then). Showing the newest ' + b.list.length + ' of ' + b.count + '.</div>';
+    }
+    if (showEvents) {
+      var ev = sys.events || [], kind = { alert: 'Alert', start: 'Start', stop: 'Stop', unclean_restart: 'Unclean restart', email: 'Email' };
+      h += '<div class="rv-os-list" id="rvOwnEvents">' + (ev.length ? ev.map(function (x) {
+        return '<div class="rv-os-item"><span class="n">' + esc(kind[x.type] || x.type) + '</span><span class="d">' + esc(new Date(x.at).toLocaleString()) + '</span><span style="flex:1;min-width:0">' + esc(x.title) + '</span></div>';
+      }).join('') : '<div class="rv-os-item">Nothing recorded yet. Starts, stops, alerts and inbox problems are listed here and kept across restarts.</div>') + '</div>';
     }
     el.innerHTML = h + '</div>';
   }
@@ -116,6 +122,7 @@
       var k = t.getAttribute('data-rvo'), slug = t.getAttribute('data-slug');
       if (k === 'toggle-all') { showAll = !showAll; drawAttention(); }
       else if (k === 'toggle-backups') { showBackups = !showBackups; drawSystem(); }
+      else if (k === 'toggle-events') { showEvents = !showEvents; drawSystem(); }
       else if (k === 'show-backups') { showBackups = true; drawSystem(); RVOwner.goto('rvOwnSystem'); }
       else if (k === 'backup-now') runBackup();
       else if (k === 'download') download(t.getAttribute('data-name'));
