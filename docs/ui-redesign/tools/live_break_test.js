@@ -37,7 +37,7 @@ const sqlite = (f) => { const d = new Dsql(dbFile()); try { return f(d); } final
   build(); await start();
   try {
     const login = async (e) => (await post('/api/login', { email: e, password: 'demo1234' })).token;
-    const admin = await login('admin@demo.local'), sam = await login('sam@demo.local'), ravi = await login('ravi@demo.local'), mira = await login('mira@demo.local'); let tina = await login('tina@demo.local');
+    const admin = await login('admin@demo.local'), sam = await login('sam@demo.local'), ravi = await login('ravi@demo.local'); let mira = await login('mira@demo.local'); let tina = await login('tina@demo.local');
     const board = async (tok) => rpc(tok || admin, 'getLiveBoard'); const card = (b, e) => b.agents.find((a) => a.email === e);
     const queue = (over) => rpc(admin, 'saveQueueConfig', { enabled: true, mode: 'roundrobin', frozen: false, agents: ['sam@demo.local', 'ravi@demo.local', 'tina@demo.local', 'mira@demo.local'].map((e) => ({ email: e, inQueue: true })), routingRules: [], timeRules: [], ...(over || {}) });
     const nextTicket = async (n) => { const r = await rpc(admin, 'createManualTicket', { subject: 'Probe ' + n + ' ' + Math.random().toString(36).slice(2, 7), customerEmail: 'probe' + n + '@example.test', customerName: 'Probe', description: 'Hello', priority: 'Low' }); return r.success ? (await rpc(admin, 'getTicketById', r.ticketId || r.id)).ticket.assignedTo : null; };
@@ -126,6 +126,36 @@ const sqlite = (f) => { const d = new Dsql(dbFile()); try { return f(d); } final
     await rpc(ravi, 'setAgentStatus', 'break');
     check('admin: an admin setting a person back to Available ends their break', (await rpc(admin, 'setAgentStatusAdmin', 'ravi@demo.local', 'available')).success && card(await board(), 'ravi@demo.local').onBreak === false && card(await board(), 'ravi@demo.local').status === 'available');
     check('admin: that break is closed in the log (not still running)', sqlite((d) => { const v = JSON.parse(d.prepare("SELECT value FROM kv WHERE key='agentBreakLog'").get().value); return v.filter((x) => x.e === 'ravi@demo.local').every((x) => x.t != null); }), sqlite((d) => d.prepare("SELECT value FROM kv WHERE key='agentBreakLog'").get()));
+
+    // ---- skipping people who are offline (a queue setting, off by default) ----
+    sqlite((d) => { for (const e of ['tina@demo.local', 'mira@demo.local']) { const row = d.prepare('SELECT id,data FROM users WHERE data LIKE ?').get('%' + e + '%'), u = JSON.parse(row.data); u.maxTickets = 100; d.prepare('UPDATE users SET data=? WHERE id=?').run(JSON.stringify(u), row.id); } });   // room for the test tickets
+    await rpc(tina, 'setAgentStatus', 'available'); await rpc(mira, 'setAgentStatus', 'available');
+    await post('/api/logout', {}, tina); await post('/api/logout', {}, mira); tina = await login('tina@demo.local'); const miraT = await login('mira@demo.local');   // nobody's page is open now
+    const two = { agents: [{ email: 'tina@demo.local', inQueue: true }, { email: 'mira@demo.local', inQueue: true }], mode: 'roundrobin' };
+    await queue(two);
+    q = await peek();
+    check('skip offline: the setting is off by default and the board says so', q.skipOffline === false, q);
+    const first = new Set(); for (let i = 0; i < 4; i++) first.add(await nextTicket(200 + i));
+    check('skip offline: with it off, offline people still get tickets in turn (as before)', first.size === 2, [...first]);
+    await rpc(miraT, 'pingPresence');   // only Mira has Resolvo open
+    await queue({ ...two, skipOffline: true });
+    q = await peek();
+    check('skip offline: with it on, the next person is Mira and Tina is listed as offline', q.skipOffline === true && q.next && q.next.email === 'mira@demo.local' && q.skipped.some((x) => x.email === 'tina@demo.local' && x.why === 'offline'), q);
+    const got2 = new Set(); for (let i = 0; i < 4; i++) { const p0 = await peek(); const g = await nextTicket(210 + i); got2.add(g); check('skip offline: the prediction matches the real assignment (' + (i + 1) + ')', p0.next && g === p0.next.email, [p0.next && p0.next.email, g]); }
+    check('skip offline: every ticket went to Mira, the person who is here', got2.size === 1 && got2.has('mira@demo.local'), [...got2]);
+    await queue({ ...two, skipOffline: true, mode: 'leastbusy' });
+    check('skip offline (least busy): the same, Mira', (await peek()).next.email === 'mira@demo.local' && (await nextTicket(220)) === 'mira@demo.local');
+    await post('/api/logout', {}, miraT);   // now nobody is online
+    await queue({ ...two, skipOffline: true, mode: 'roundrobin' });
+    q = await peek();
+    check('skip offline: when nobody is online it falls back to everyone, so a ticket is never left unassigned', q.state === 'on' && !!q.next && q.skipped.every((x) => x.why !== 'offline'), q);
+    const g3 = await nextTicket(230);
+    check('skip offline: and the real assignment does assign it', ['tina@demo.local', 'mira@demo.local'].includes(g3), g3);
+    r = await rpc(admin, 'saveQueueConfig', { enabled: true, mode: 'roundrobin', agents: two.agents });
+    check('skip offline: saving the queue without mentioning the setting keeps it as it was', (await peek()).skipOffline === true, await peek());
+    await rpc(admin, 'saveQueueConfig', { enabled: true, mode: 'roundrobin', agents: two.agents, skipOffline: false });
+    check('skip offline: and it can be switched off', (await peek()).skipOffline === false);
+    mira = await login('mira@demo.local');
 
     // ---- the wallboard ----
     await rpc(sam, 'setAgentStatus', 'break'); await queue({ mode: 'roundrobin' });

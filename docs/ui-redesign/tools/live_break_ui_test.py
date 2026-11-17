@@ -141,6 +141,17 @@ async def main():
         check("back: Sam leaves the break group and the counter stops", gs[2] == [] and await pg.locator(".rvl-chip--break").count() == 0, gs)
         check("back: his card shows his breaks today (a count and minutes)", re.search(r"breaks today\s+\d+ ·", await pg.inner_text('.rvl-agent[data-agent="sam@demo.local"]'), re.I) is not None, await pg.inner_text('.rvl-agent[data-agent="sam@demo.local"]'))
 
+        # ---- the queue setting "Skip people who are offline" ----
+        call(adm, "saveQueueConfig", {"enabled": True, "mode": "roundrobin", "agents": [{"email": e, "inQueue": True} for e in ("sam@demo.local", "tina@demo.local", "mira@demo.local")]})
+        await pg.evaluate("App.navigate('settings')"); await pg.wait_for_timeout(800); await pg.evaluate("App.renderUnifiedSettings('queue-config')"); await pg.wait_for_selector("#q_skipoff", timeout=15000)
+        check("queue setting: 'Skip people who are offline' is shown, off by default", await pg.is_checked("#q_skipoff") is False and "offline" in (await pg.inner_text("#contentArea")).lower())
+        await pg.check("#q_skipoff"); await pg.evaluate("App._saveQueueConfig()"); await pg.wait_for_timeout(1500)
+        board = call(adm, "getLiveBoard", "")
+        check("queue setting: ticking it and saving turns it on (the board's next-up card reports it)", board["queue"].get("skipOffline") is True, board["queue"])
+        await pg.evaluate("RVL.poll=1500"); await pg.evaluate("App.navigate('live-team')"); await pg.wait_for_selector(".rvl-next", timeout=15000); await pg.wait_for_timeout(2500)
+        check("next up: the card says offline people are skipped while someone else is online", "skipped while someone else is online" in await pg.inner_text(".rvl-next"))
+        call(adm, "saveQueueConfig", {"enabled": True, "mode": "roundrobin", "skipOffline": False, "agents": [{"email": e, "inQueue": True} for e in ("sam@demo.local", "tina@demo.local", "mira@demo.local")]})
+
         # ---- auto-assign off / frozen ----
         call(adm, "saveQueueConfig", {"enabled": False, "agents": []}); await pg.wait_for_timeout(2800)
         check("next up: with auto-assign off it says so", "Auto-assign is off" in await pg.inner_text(".rvl-next"))

@@ -574,6 +574,7 @@ function readBrandDB(slug){
   }
   const db=_openDB(slug);
   const result={};
+  Object.defineProperty(result,'_slug',{value:slug,enumerable:false});
   // Row-table collections
   for(const[jsKey,table]of Object.entries(ROW_TABLES)){
     result[jsKey]=db.prepare(`SELECT data FROM ${table}`).all().map(r=>JSON.parse(r.data));
@@ -4647,6 +4648,7 @@ app.post('/api/call',async(req,res)=>{
         lastIndex:prev.lastIndex||0,
         frozen:config.frozen||false,
         priorityRouting:config.priorityRouting||false,
+        skipOffline:config.skipOffline!==undefined?!!config.skipOffline:!!prev.skipOffline,
         depthWarningThreshold:config.depthWarningThreshold||5,
         agents:config.agents||[],
         routingRules:config.routingRules||[],
@@ -8047,6 +8049,16 @@ function _isTicketUnread(t,email){
 // ══════════════════════════════════════════════════════════════════════════════
 // QUEUE ENGINE — Smart auto-assignment with routing rules
 // ══════════════════════════════════════════════════════════════════════════════
+// Optional (queue setting "Skip people who are offline"): the default round robin / least busy choice leaves out people marked Active whose Resolvo page has not been open for QUEUE_OFFLINE_MIN minutes,
+// but only when someone else IS online, so tickets are never left unassigned just because nobody has a page open (at night, or right after a restart).
+const QUEUE_OFFLINE_MIN=10;
+function _queuePool(db,list){
+  const slug=db&&db._slug,cfg=(db&&db.queueConfig)||{};
+  if(!cfg.skipOffline||!slug)return{pool:list,left:[]};
+  const online=list.filter(a=>{const m=_presenceSeenMin(slug,a.email);return m!=null&&m<=QUEUE_OFFLINE_MIN;});
+  if(!online.length||online.length===list.length)return{pool:list,left:[]};
+  return{pool:online,left:list.filter(a=>!online.includes(a))};
+}
 function autoAssignAgent(db, ticket) {
   const cfg = db.queueConfig || {};
   if (!cfg.enabled) return null;
@@ -8113,10 +8125,11 @@ function autoAssignAgent(db, ticket) {
     return true;
   });
   if (!available.length) return null;
+  const pool = _queuePool(db, available).pool;
   const mode = cfg.mode || 'roundrobin';
   if (mode === 'leastbusy') {
     // Feature 8: SLA-aware — assign to agent with most capacity
-    const ranked = available.map(a => {
+    const ranked = pool.map(a => {
       const openCount = (db.tickets || []).filter(t => t.assignedTo === a.email && !['resolved','closed'].includes(t.status)).length;
       return { email: a.email, openCount };
     }).sort((a, b) => a.openCount - b.openCount);
@@ -8124,9 +8137,9 @@ function autoAssignAgent(db, ticket) {
   }
   // Round robin
   const lastIdx = cfg.lastIndex || 0;
-  const nextIdx = lastIdx % available.length;
-  const chosen = available[nextIdx];
-  db.queueConfig.lastIndex = (nextIdx + 1) % available.length;
+  const nextIdx = lastIdx % pool.length;
+  const chosen = pool[nextIdx];
+  db.queueConfig.lastIndex = (nextIdx + 1) % pool.length;
   return chosen.email;
 }
 
@@ -9793,7 +9806,7 @@ function _breaksToday(log,email,now){const IST=5.5*3600000,day=86400000,start=Ma
 function _peekQueue(db,slug){
   const cfg=db.queueConfig||{},users=db.users||[];
   const rules=(cfg.routingRules||[]).filter(r=>r.enabled).length+(cfg.timeRules||[]).filter(r=>r.enabled).length+(cfg.priorityRouting?1:0);
-  const base={rules,mode:cfg.mode==='leastbusy'?'leastbusy':'roundrobin'};
+  const base={rules,mode:cfg.mode==='leastbusy'?'leastbusy':'roundrobin',skipOffline:!!cfg.skipOffline};
   if(!cfg.enabled)return{...base,state:'off'};
   if(cfg.frozen)return{...base,state:'frozen'};
   const openN={};(db.tickets||[]).forEach(t=>{if(t.assignedTo&&!['resolved','closed'].includes(t.status))openN[t.assignedTo]=(openN[t.assignedTo]||0)+1;});
@@ -9803,10 +9816,11 @@ function _peekQueue(db,slug){
     if(st==='away')skipped.push({email:u.email,name:nm,why:u.awayReason==='break'?'break':'away',since:u.statusUpdatedAt||null});
     else if(n>=max)skipped.push({email:u.email,name:nm,why:'full',open:n,max});
     else ok.push({email:u.email,name:nm,open:n,max,seenMin:_presenceSeenMin(slug,u.email)});});
-  let order=ok;
-  if(base.mode==='leastbusy')order=ok.slice().sort((a,b)=>a.open-b.open);
-  else if(ok.length){const i=(cfg.lastIndex||0)%ok.length;order=ok.slice(i).concat(ok.slice(0,i));}
-  return{...base,state:order.length?'on':'nobody',next:order[0]||null,then:order.slice(1,5),skipped};
+  const qp=_queuePool(db,ok),pool=qp.pool;qp.left.forEach(a=>skipped.push({email:a.email,name:a.name,why:'offline',seenMin:a.seenMin}));
+  let order=pool;
+  if(base.mode==='leastbusy')order=pool.slice().sort((a,b)=>a.open-b.open);
+  else if(pool.length){const i=(cfg.lastIndex||0)%pool.length;order=pool.slice(i).concat(pool.slice(0,i));}
+  return{...base,skipOffline:!!cfg.skipOffline,state:order.length?'on':'nobody',next:order[0]||null,then:order.slice(1,5),skipped};
 }
 
 function _liveBuild(db,slug,team){

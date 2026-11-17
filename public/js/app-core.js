@@ -11144,6 +11144,8 @@ const App = {
               '</select>'),
             App._sRow('Priority Routing','Critical tickets → agent with most capacity',
               '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="q_prio" '+(qcfg.priorityRouting?'checked':'')+' style="width:16px;height:16px;"><span style="font-size:12px;">'+(qcfg.priorityRouting?'On':'Off')+'</span></label>'),
+            App._sRow('Skip people who are offline','Only when someone else is online. Offline = marked Active but Resolvo not open for 10 minutes',
+              '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="q_skipoff" '+(qcfg.skipOffline?'checked':'')+' style="width:16px;height:16px;"><span style="font-size:12px;">'+(qcfg.skipOffline?'On':'Off')+'</span></label>'),
             App._sRow('Depth Warning Threshold','Alert when agent has this many open tickets',
               '<input type="number" id="q_thresh" class="form-input" style="width:70px;" value="'+(qcfg.depthWarningThreshold||5)+'" min="1" max="50">'),
           ])+
@@ -12616,6 +12618,7 @@ const App = {
     var enabled = document.getElementById('q_enabled')?.checked||false;
     var mode = document.getElementById('q_mode')?.value||'roundrobin';
     var priorityRouting = document.getElementById('q_prio')?.checked||false;
+    var skipOffline = document.getElementById('q_skipoff')?.checked||false;
     var depthWarningThreshold = parseInt(document.getElementById('q_thresh')?.value||5);
     var agents = [];
     document.querySelectorAll('[data-agent-email]').forEach(function(cb){
@@ -12648,7 +12651,7 @@ const App = {
       var enabled2 = document.querySelector('[data-tr-en="'+idx+'"]')?.checked!==false;
       if(assignTo)timeRules.push({startHour,endHour,assignTo,enabled:enabled2});
     });
-    var r = await App.callAsync('saveQueueConfig',{enabled,mode,priorityRouting,depthWarningThreshold,agents,routingRules,timeRules});
+    var r = await App.callAsync('saveQueueConfig',{enabled,mode,priorityRouting,skipOffline,depthWarningThreshold,agents,routingRules,timeRules});
     if(r&&r.success){App.showToast('Queue config saved ✅','success');App.renderUnifiedSettings('queue-config');}
     else App.showToast('Failed','error');
   },

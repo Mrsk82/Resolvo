@@ -163,12 +163,13 @@
   function offlineNote(q) {
     var gone = [q.next].concat(q.then || []).filter(function (x) { return x && (x.seenMin == null || x.seenMin > 10); });
     if (!gone.length || !q.next) return '';
+    if (q.skipOffline) return '';   // offline people are skipped when someone else is online; if nobody is, the ticket still goes to the next person
     var first = function (x) { return esc((x.name || '').split(' ')[0]); };
     return '<p class="rvl-warn" role="note">' + (gone[0] === q.next ? first(q.next) + ' has not had Resolvo open for ' + (q.next.seenMin == null ? 'a while' : mins(q.next.seenMin)) + ' but is marked Active, so the ticket will still go to them.' : gone.map(first).join(', ') + ' ' + (gone.length === 1 ? 'is' : 'are') + ' marked Active but not online.') + '</p>';
   }
   function nextUp(d) {
     var q = d.queue || { state: 'off' }, body;
-    var skip = function (s) { var why = s.why === 'break' ? 'on a break' + liveMin(sinceMs(s.since)) : s.why === 'away' ? 'inactive' : 'at their limit (' + s.open + ' of ' + s.max + ')'; return '<li><b>' + esc((s.name || '').split(' ')[0]) + '</b> ' + why + '</li>'; };
+    var skip = function (s) { var why = s.why === 'break' ? 'on a break' + liveMin(sinceMs(s.since)) : s.why === 'away' ? 'inactive' : s.why === 'offline' ? 'offline' + (s.seenMin != null ? ' (seen ' + mins(s.seenMin) + ' ago)' : '') : 'at their limit (' + s.open + ' of ' + s.max + ')'; return '<li><b>' + esc((s.name || '').split(' ')[0]) + '</b> ' + why + '</li>'; };
     if (q.state === 'off') body = '<p class="rvl-next__none">Auto-assign is off.</p><p class="rv-hint">New tickets stay with no owner until someone takes them. Turn it on in Settings, Queue.</p>';
     else if (q.state === 'frozen') body = '<p class="rvl-next__none">The queue is frozen.</p><p class="rv-hint">New tickets are not being handed out.</p>';
     else if (q.state === 'nobody') body = '<p class="rvl-next__none">Nobody can take a new ticket right now.</p><p class="rv-hint">They are all inactive, on a break or at their limit, so new tickets stay with no owner.</p>';
@@ -178,6 +179,7 @@
       '<p class="rv-hint">' + (q.mode === 'leastbusy' ? 'The person with the fewest open tickets.' : 'People who can take one, in turn.') + '</p>';
     return '<section class="rvl-card rvl-next" aria-label="Next ticket"><h2 class="rvl-h">Next ticket goes to</h2>' + body +
       (q.skipped && q.skipped.length ? '<h3 class="rvl-sub">Not getting tickets now</h3><ul class="rvl-skip">' + q.skipped.map(skip).join('') + '</ul>' : '') +
+      (q.skipOffline ? '<p class="rv-hint">Offline people are skipped while someone else is online.</p>' : '') +
       (q.rules ? '<p class="rv-hint">' + q.rules + ' routing rule' + (q.rules === 1 ? '' : 's') + ' (keyword, time or priority) can send a particular ticket to someone else.</p>' : '') + '</section>';
   }
   function agentCard(a) {
