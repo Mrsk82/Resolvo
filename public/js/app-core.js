@@ -844,19 +844,6 @@ const AI = {
       .replace(/"/g,'&quot;').replace(/'/g,'&#039;');
   },
 
-  // The local calendar date as YYYY-MM-DD. toISOString() gives the UTC date, which in India is still "yesterday"
-  // until 05:30, so today's appointments, date-picker minimums and follow-up defaults were a day off after midnight.
-  _todayLocal: function(d) {
-    d = d || new Date();
-    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-  },
-
-  // For a value placed inside a quoted JS string in an inline onclick="...('VALUE')": HTML-escaping alone is
-  // not enough there (the browser turns &#039; back into ' before the handler runs), so escape for JS first.
-  _jsq: function(str) {
-    return App._esc(String(str == null ? '' : str).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\x22').replace(/\r?\n/g, '\\n').replace(/[\u2028\u2029]/g, ''));
-  },
-
   _callBackend: function(fn, arg) {
     var token = (typeof localStorage !== 'undefined' && localStorage.getItem('tt_session_token')) || '';
     return fetch('/api/call', {
@@ -19717,6 +19704,18 @@ App.bulkUpdateIssuesPhase5 = async function(action, value) {
 // ─── HELPER UTILITIES ──────────────────────────────────────────
 App._esc = function(s) {
   return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+};
+// For a value placed inside a quoted JS string in an inline onclick="...('VALUE')": HTML-escaping alone is
+// not enough there (the browser turns &#039; back into ' before the handler runs), so escape for JS first.
+// (Must live on App: it was once placed inside the AI object by mistake, which broke every App._jsq caller.)
+App._jsq = function(str) {
+  return App._esc(String(str == null ? '' : str).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\x22').replace(/\r?\n/g, '\\n').replace(/[\u2028\u2029]/g, ''));
+};
+// The local calendar date as YYYY-MM-DD. toISOString() gives the UTC date, which in India is still "yesterday"
+// until 05:30, so today's appointments, date-picker minimums and follow-up defaults were a day off after midnight.
+App._todayLocal = function(d) {
+  d = d || new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 };
 App._fmtDT = function(d, dateOnly) {
   if (!d) return '—';
