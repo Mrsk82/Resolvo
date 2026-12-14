@@ -215,10 +215,13 @@ const Search = {
     var q = query.toLowerCase();
     var issues = App.allIssues || [];
     var tickets = this._ticketCache || [];
+    // Escape first, then mark matches inside the escaped text (a ticket subject is customer text).
     var highlight = function(text) {
-      if (!q) return text;
-      var re = new RegExp('(' + q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + ')', 'gi');
-      return text.replace(re, '<mark style="background:var(--accent-dim);color:var(--accent);border-radius:2px;">$1</mark>');
+      var safe = App._esc(text || '');
+      var eq = App._esc(q);
+      if (!eq) return safe;
+      var re = new RegExp('(' + eq.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + ')', 'gi');
+      return safe.replace(re, '<mark style="background:var(--accent-dim);color:var(--accent);border-radius:2px;">$1</mark>');
     };
 
     var html = '';
@@ -245,8 +248,8 @@ const Search = {
       html += '<div class="search-result-group"><div class="search-group-label">Tickets (' + scoredTickets.length + ')</div>';
       scoredTickets.forEach(function(s) {
         var t = s.ticket;
-        html += '<div class="search-result-item" onclick="App.renderTicketDetail(\'' + t.id + '\');Search.close();">' +
-          '<div class="search-result-id">' + t.id + '</div>' +
+        html += '<div class="search-result-item" onclick="App.renderTicketDetail(\'' + App._jsq(t.id) + '\');Search.close();">' +
+          '<div class="search-result-id">' + App._esc(t.id) + '</div>' +
           '<div class="search-result-title">' + highlight((t.subject||'').substring(0,60)) + '</div>' +
         '</div>';
       });
@@ -282,9 +285,11 @@ const Search = {
         if (word.length > 2 && title.includes(word)) score += 10;
         if (word.length > 2 && desc.includes(word)) score += 5;
       });
-      // Priority boost
-      if (i.priority === 'Critical') score += 5;
-      if (!['Resolved','Closed'].includes(i.status)) score += 3;
+      // Priority/open nudge only breaks ties between real matches (otherwise every open issue "matched" every query)
+      if (score > 0) {
+        if (i.priority === 'Critical') score += 5;
+        if (!['Resolved','Closed'].includes(i.status)) score += 3;
+      }
 
       return { issue: i, score: score };
     }).filter(function(s){ return s.score > 0; })
@@ -295,9 +300,9 @@ const Search = {
       html += '<div class="search-result-group"><div class="search-group-label">Issues (' + scored.length + ')</div>';
       scored.forEach(function(s) {
         var i = s.issue;
-        html += '<div class="search-result-item" onclick="App.navigate(\'issue-detail\',{id:\'' + i.id + '\'});Search.close();">' +
-          '<div class="search-result-id">' + i.id + '</div>' +
-          '<div class="search-result-title">' + highlight(i.title.substring(0,60)) + '</div>' +
+        html += '<div class="search-result-item" onclick="App.navigate(\'issue-detail\',{id:\'' + App._jsq(i.id) + '\'});Search.close();">' +
+          '<div class="search-result-id">' + App._esc(i.id) + '</div>' +
+          '<div class="search-result-title">' + highlight((i.title || '').substring(0,60)) + '</div>' +
           '<div style="display:flex;gap:6px;flex-shrink:0;">';
         if (App.priorityBadge) html += App.priorityBadge(i.priority);
         html += '</div></div>';
@@ -305,7 +310,7 @@ const Search = {
       html += '</div>';
     }
 
-    results.innerHTML = html || ('<div class="search-empty">No results for "' + query + '"</div>');
+    results.innerHTML = html || ('<div class="search-empty">No results for "' + App._esc(query) + '"</div>');
   }
 };
 
@@ -837,6 +842,19 @@ const AI = {
     return String(str)
       .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
       .replace(/"/g,'&quot;').replace(/'/g,'&#039;');
+  },
+
+  // The local calendar date as YYYY-MM-DD. toISOString() gives the UTC date, which in India is still "yesterday"
+  // until 05:30, so today's appointments, date-picker minimums and follow-up defaults were a day off after midnight.
+  _todayLocal: function(d) {
+    d = d || new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  },
+
+  // For a value placed inside a quoted JS string in an inline onclick="...('VALUE')": HTML-escaping alone is
+  // not enough there (the browser turns &#039; back into ' before the handler runs), so escape for JS first.
+  _jsq: function(str) {
+    return App._esc(String(str == null ? '' : str).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\x22').replace(/\r?\n/g, '\\n').replace(/[\u2028\u2029]/g, ''));
   },
 
   _callBackend: function(fn, arg) {
@@ -1458,13 +1476,26 @@ const App = {
     if (errEl) errEl.style.display = 'none';
     try {
       const rememberMe = (document.getElementById('rememberMe')||{}).checked || false;
+      const otpEl = document.getElementById('loginOtp');
+      const otp = otpEl ? otpEl.value.trim() : '';
       const res = await fetch('/api/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, rememberMe })
+        body: JSON.stringify({ email, password, rememberMe, otp: otp || undefined })
       });
       const data = await res.json();
       if (!data.success) {
+        if (data.needs2FA) {
+          // Two-factor sign-in: show a code box under the password (once) and ask for the code.
+          if (!otpEl) {
+            var pw = document.getElementById('loginPassword');
+            if (pw) pw.insertAdjacentHTML('afterend', '<input id="loginOtp" class="form-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code" style="margin-top:10px;text-align:center;letter-spacing:4px;" onkeydown="if(event.key===\'Enter\')App._doLogin()">');
+          } else { otpEl.value = ''; }
+          setTimeout(function(){ var o = document.getElementById('loginOtp'); if (o) o.focus(); }, 50);
+          if (errEl) { errEl.textContent = data.error || 'Enter your 6-digit code.'; errEl.style.display = 'block'; }
+          if (btn) { btn.textContent = 'Sign In →'; btn.disabled = false; }
+          return;
+        }
         if (data.maintenance) {
           // Show maintenance screen
           if (errEl) { errEl.innerHTML = '🔧 <strong>Platform under maintenance</strong><br>' + (data.error||'Back soon.') + (data.scheduledEnd?'<br><small>Scheduled end: '+new Date(data.scheduledEnd).toLocaleString()+'</small>':''); errEl.style.display = 'block'; errEl.style.background = '#FEF3C7'; errEl.style.color = '#92400E'; errEl.style.border = '1px solid #F59E0B'; }
@@ -1594,12 +1625,9 @@ const App = {
     localStorage.removeItem('tt_session_token');
     localStorage.removeItem('tt_owner_token');
     localStorage.setItem('tt_is_owner', 'true');
-    if (ownerToken) {
-      localStorage.setItem('tt_session_token', ownerToken);
-      App._safeOwnerDashboard();
-    } else {
-      location.reload();
-    }
+    if (ownerToken) localStorage.setItem('tt_session_token', ownerToken);
+    // Reload so none of the brand app's handlers and timers keep running behind the owner dashboard.
+    location.reload();
   },
 
   // Safe wrapper — falls back to page reload if dashboard render throws
@@ -1999,14 +2027,14 @@ const App = {
         <td class="c-act" style="padding:11px 14px;text-align:right;">
           <div style="display:flex;gap:4px;justify-content:flex-end;position:relative;">
             <button onclick="App._ownerEnterBrand('${b.slug}')" style="background:var(--accent);color:#0d0e14;border:none;border-radius:5px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;">Enter →</button>
-            <button onclick="App._ownerEditBrand('${b.slug}','${App._esc(b.name)}')" style="background:var(--bg-elevated);color:var(--text-secondary);border:1px solid var(--border);border-radius:5px;padding:4px 8px;font-size:11px;cursor:pointer;">Edit</button>
+            <button onclick="App._ownerEditBrand('${b.slug}','${App._jsq(b.name)}')" style="background:var(--bg-elevated);color:var(--text-secondary);border:1px solid var(--border);border-radius:5px;padding:4px 8px;font-size:11px;cursor:pointer;">Edit</button>
             <button onclick="App._toggleOwnerMenu('rowMenu_${b.slug}')" style="background:var(--bg-elevated);color:var(--text-muted);border:1px solid var(--border);border-radius:5px;padding:4px 8px;font-size:11px;cursor:pointer;">⋯</button>
             <div id="rowMenu_${b.slug}" class="owner-dropdown-menu" style="display:none;position:absolute;right:0;top:calc(100% + 4px);background:var(--bg-card);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,.3);min-width:170px;z-index:200;overflow:hidden;text-align:left;">
-              <button onclick="App._ownerManageFeatures('${b.slug}','${App._esc(b.name)}');App._toggleOwnerMenu('rowMenu_${b.slug}')" style="display:block;width:100%;text-align:left;padding:8px 14px;background:none;border:none;font-size:12px;color:var(--text-secondary);cursor:pointer;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='none'">⚡ Feature Overrides</button>
+              <button onclick="App._ownerManageFeatures('${b.slug}','${App._jsq(b.name)}');App._toggleOwnerMenu('rowMenu_${b.slug}')" style="display:block;width:100%;text-align:left;padding:8px 14px;background:none;border:none;font-size:12px;color:var(--text-secondary);cursor:pointer;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='none'">⚡ Feature Overrides</button>
               <button onclick="App._ownerCloneConfig('${b.slug}');App._toggleOwnerMenu('rowMenu_${b.slug}')" style="display:block;width:100%;text-align:left;padding:8px 14px;background:none;border:none;font-size:12px;color:var(--text-secondary);cursor:pointer;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='none'">📋 Clone Config</button>
-              <button onclick="App._ownerShowCRMNotes('${b.slug}','${App._esc(b.name)}');App._toggleOwnerMenu('rowMenu_${b.slug}')" style="display:block;width:100%;text-align:left;padding:8px 14px;background:none;border:none;font-size:12px;color:var(--text-secondary);cursor:pointer;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='none'">🗒 CRM Notes</button>
+              <button onclick="App._ownerShowCRMNotes('${b.slug}','${App._jsq(b.name)}');App._toggleOwnerMenu('rowMenu_${b.slug}')" style="display:block;width:100%;text-align:left;padding:8px 14px;background:none;border:none;font-size:12px;color:var(--text-secondary);cursor:pointer;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='none'">🗒 CRM Notes</button>
               <button onclick="App._ownerShowInvoice('${b.slug}');App._toggleOwnerMenu('rowMenu_${b.slug}')" style="display:block;width:100%;text-align:left;padding:8px 14px;background:none;border:none;font-size:12px;color:var(--text-secondary);cursor:pointer;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='none'">🧾 Generate Invoice</button>
-              <button onclick="App._ownerBulkTicketOps('${b.slug}','${App._esc(b.name)}');App._toggleOwnerMenu('rowMenu_${b.slug}')" style="display:block;width:100%;text-align:left;padding:8px 14px;background:none;border:none;font-size:12px;color:var(--text-secondary);cursor:pointer;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='none'">🎫 Bulk Ticket Ops</button>
+              <button onclick="App._ownerBulkTicketOps('${b.slug}','${App._jsq(b.name)}');App._toggleOwnerMenu('rowMenu_${b.slug}')" style="display:block;width:100%;text-align:left;padding:8px 14px;background:none;border:none;font-size:12px;color:var(--text-secondary);cursor:pointer;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='none'">🎫 Bulk Ticket Ops</button>
               <button onclick="App._ownerSuspendBrand('${b.slug}','${b.status}');App._toggleOwnerMenu('rowMenu_${b.slug}')" style="display:block;width:100%;text-align:left;padding:8px 14px;background:none;border:none;border-top:1px solid var(--border);font-size:12px;color:var(--critical);cursor:pointer;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background='none'">${b.status==='active'?'🔒 Suspend Brand':'♻ Reactivate Brand'}</button>
             </div>
           </div>
@@ -2063,7 +2091,7 @@ const App = {
     const blob = new Blob([csv], {type:'text/csv'});
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = 'resolvo-brands-' + new Date().toISOString().split('T')[0] + '.csv';
+    a.href = url; a.download = 'resolvo-brands-' + App._todayLocal() + '.csv';
     document.body.appendChild(a); a.click(); a.remove();
     URL.revokeObjectURL(url);
   },
@@ -2560,7 +2588,7 @@ const App = {
                 '</div>'+
                 '<div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0;">'+
                   '<span style="font-size:10px;font-weight:700;padding:2px 8px;border-radius:8px;background:'+(t.status==='open'?'var(--critical-dim)':'var(--low-dim)')+';color:'+(t.status==='open'?'var(--critical)':'var(--low)')+';">'+t.status+'</span>'+
-                  (t.status!=='replied'&&t.status!=='closed'?'<button onclick="App._ownerReplySupport(\''+t.id+'\',\''+App._esc(t.fromName||t.from)+'\')" class="btn-secondary btn-sm" style="font-size:11px;">Reply</button>':'')+
+                  (t.status!=='replied'&&t.status!=='closed'?'<button onclick="App._ownerReplySupport(\''+t.id+'\',\''+App._jsq(t.fromName||t.from)+'\')" class="btn-secondary btn-sm" style="font-size:11px;">Reply</button>':'')+
                 '</div>'+
               '</div>'+
             '</div>';
@@ -2903,16 +2931,10 @@ const App = {
     localStorage.setItem('tt_brand_theme', data.brand.theme || 'midnight');
     localStorage.setItem('tt_brand_color', data.brand.accentColor || '#10B981');
     localStorage.setItem('tt_brand_logo', data.brand.logoUrl || '');
-    // Hide owner dashboard, show brand app
-    const ownerEl = document.getElementById('owner-dashboard');
-    if (ownerEl) ownerEl.style.display = 'none';
-    this.currentUser = data.user;
-    App._applyBrandCustomization(data.user);
-    App._showImpersonationBanner();
-    document.getElementById('main-app').style.display = 'flex';
-    try { const fr = await this.callAsync('getAllFeatureFlags'); this.featureFlags = (fr && fr.success) ? fr.flags : {}; } catch(e) { this.featureFlags = {}; }
-    this.setupUI();
-    this.navigate('dashboard');
+    // Start the brand app fresh. Building it in place a second time (setupUI) stacked every click handler and timer
+    // each time the owner entered a workspace: double navigation, a dead sidebar toggle, multiplying polls.
+    // The normal start-up path already recognises an impersonation session and shows the banner.
+    location.reload();
   },
 
   // Sidebar sections fold under their label (remembered). "Issues" starts folded: a support team rarely needs it, and it is one click away.
@@ -3180,7 +3202,11 @@ const App = {
       App.showToast('✓ Sent to '+r.sent+' admins'+(r.failed>0?' ('+r.failed+' failed)':''), 'success');
       App._pendingBulkSlugs=null;
       if (App._ob) { App._ob.selected.clear(); App._ownerRenderBrandsTable(); }
-    } else App.showToast('Failed: '+(r&&r.error||'unknown'),'error');
+    } else {
+      App.showToast('Failed: '+(r&&r.error||'unknown'),'error');
+      // Let the owner try again without closing the window (the button used to stay on "Sending...").
+      if (btn) { btn.textContent = 'Send to All Admins'; btn.disabled = false; }
+    }
   },
 
   // ── CROSS-BRAND SEARCH ────────────────────────────────────────────────────────
@@ -4411,7 +4437,7 @@ const App = {
     ]);
     
     const devOptions = (devsRes.success ? devsRes.developers : [])
-      .map(d => `<option value="${d.email}">${d.name || d.email}</option>`).join('');
+      .map(d => `<option value="${App._esc(d.email)}">${App._esc(d.name || d.email)}</option>`).join('');
     
     const moduleOptions = (modulesRes.success ? modulesRes.modules : [])
       .map(m => `<option value="${m}">${m}</option>`).join('');
@@ -4553,7 +4579,7 @@ const App = {
       const list = document.getElementById('duplicateList');
       if (result && result.length > 0) {
         list.innerHTML = result.map(d => 
-          `<div class="duplicate-issue-link" onclick="App.navigate('issue-detail',{id:'${d.id}'})">${d.id}   ${d.title} <span style="color:var(--text-dim)">[${d.status}]</span></div>`
+          `<div class="duplicate-issue-link" onclick="App.navigate('issue-detail',{id:'${App._jsq(d.id)}'})">${App._esc(d.id)}   ${App._esc(d.title)} <span style="color:var(--text-dim)">[${d.status}]</span></div>`
         ).join('');
         warning.style.display = 'block';
       } else {
@@ -4610,7 +4636,7 @@ const App = {
       const warning = document.getElementById('duplicateWarning');
       const list = document.getElementById('duplicateList');
       list.innerHTML = result.duplicates.map(d => 
-        `<div class="duplicate-issue-link" onclick="App.navigate('issue-detail',{id:'${d.id}'})">${d.id}   ${d.title}</div>`
+        `<div class="duplicate-issue-link" onclick="App.navigate('issue-detail',{id:'${App._jsq(d.id)}'})">${App._esc(d.id)}   ${App._esc(d.title)}</div>`
       ).join('');
       warning.style.display = 'block';
       this.showToast('Possible duplicates detected. Dismiss to proceed.', 'warning');
@@ -4640,7 +4666,7 @@ const App = {
     this.users = devsRes.success ? devsRes.developers : [];
     this.modules = modulesRes.success ? modulesRes.modules : [];
     
-    const devOptions = this.users.map(d => `<option value="${d.email}">${d.name || d.email}</option>`).join('');
+    const devOptions = this.users.map(d => `<option value="${App._esc(d.email)}">${App._esc(d.name || d.email)}</option>`).join('');
     const modOptions = this.modules.map(m => `<option value="${m}">${m}</option>`).join('');
     
     document.getElementById('contentArea').innerHTML = `
@@ -4733,10 +4759,10 @@ const App = {
       const slaClass = i.slaBreached ? 'breach' : i.slaRisk ? 'risk' : 'ok';
       const slaText = i.slaBreached ? 'BREACHED' : `${i.slaHoursRemaining}h left`;
       return `
-        <tr onclick="App.navigate('issue-detail', {id:'${i.id}'})" title="${i.title}" data-issue-id="${i.id}">
+        <tr onclick="App.navigate('issue-detail', {id:'${i.id}'})" title="${App._esc(i.title)}" data-issue-id="${i.id}">
           <td><input type="checkbox" class="issue-checkbox" data-issue-id="${i.id}" onchange="App.toggleIssueSelect('${i.id}', this)" onclick="event.stopPropagation()"></td>
           <td><span class="issue-id">${i.id}</span></td>
-          <td style="max-width:280px"><div class="truncate">${i.source==='email'?'<span title="Email Ticket" style="font-size:11px;margin-right:5px;">📬</span>':''}${i.title}</div></td>
+          <td style="max-width:280px"><div class="truncate">${i.source==='email'?'<span title="Email Ticket" style="font-size:11px;margin-right:5px;">📬</span>':''}${App._esc(i.title)}</div></td>
           <td>${this.priorityBadge(i.priority)}</td>
           <td>
             <div class="status-picker-wrap">
@@ -4793,7 +4819,7 @@ const App = {
     document.getElementById('pageTitle').textContent = i.id;
     
     const devOptions = (devsRes.success ? devsRes.developers : [])
-      .map(d => `<option value="${d.email}" ${d.email===i.assignedTo?'selected':''}>${d.name||d.email}</option>`).join('');
+      .map(d => `<option value="${App._esc(d.email)}" ${d.email===i.assignedTo?'selected':''}>${App._esc(d.name||d.email)}</option>`).join('');
     
     const slaClass = i.slaBreached ? 'breach' : i.slaRisk ? 'risk' : 'ok';
     const slaText = i.slaBreached
@@ -4837,7 +4863,7 @@ const App = {
         <div class="comment-avatar">${c.userEmail.charAt(0).toUpperCase()}</div>
         <div class="comment-body">
           <div class="comment-meta">
-            <span class="comment-author">${c.userEmail}</span>
+            <span class="comment-author">${App._esc(c.userEmail)}</span>
             <span>·</span>
             <span>${this.relativeTime(c.timestamp)}</span>
           </div>
@@ -4864,7 +4890,7 @@ const App = {
         <div style="width:1px;height:18px;background:var(--border);"></div>
         ${canChangeStatus ? `<button class="btn-primary btn-sm" onclick="App.showStatusModal('${i.id}', '${i.status}')">Update Status</button>` : ''}
         ${isAdmin ? `<button class="btn-secondary btn-sm" onclick="App.showAssignModal('${i.id}')">Reassign</button>` : ''}
-        <button class="btn-secondary btn-sm" style="background:var(--accent-dim);color:var(--accent);border-color:var(--border-accent)" onclick="AIAssist.open('${i.id}', '${this.escapeHtml(i.title)}')">✨ AI Assist</button>
+        <button class="btn-secondary btn-sm" style="background:var(--accent-dim);color:var(--accent);border-color:var(--border-accent)" onclick="AIAssist.open('${i.id}', '${App._jsq(i.title)}')">✨ AI Assist</button>
         <button class="btn-secondary btn-sm" id="watcherBtn" onclick="App.toggleWatcher('${i.id}')">👁 Watch</button>
         <div style="flex:1;min-width:4px;"></div>
         <button class="btn-secondary btn-sm" onclick="App._toggleIssueMoreMenu(this,'${i.id}','${i.status}')">⋯ More</button>
@@ -5100,7 +5126,7 @@ const App = {
   showAssignModal(issueId) {
     this.callAsync('getDevelopers').then(devsRes => {
       const options = (devsRes.success ? devsRes.developers : [])
-        .map(d => `<option value="${d.email}">${d.name||d.email}</option>`).join('');
+        .map(d => `<option value="${App._esc(d.email)}">${App._esc(d.name||d.email)}</option>`).join('');
       
       const html = `
         <div class="modal-overlay" onclick="if(event.target===this)this.remove()">
@@ -5227,10 +5253,10 @@ const App = {
         <td>
           <div style="display:flex;gap:4px;flex-wrap:wrap;">
             <button class="btn-secondary btn-sm" onclick="App.showEditUserModal(${safeUser})" title="Edit user">✎ Edit</button>
-            <button class="btn-secondary btn-sm" onclick="App.showResetPasswordModal('${u.id}','${this._esc(u.name)}')" title="Set new password for user">🔑</button>
-            <button class="btn-secondary btn-sm" onclick="App._forcePasswordChange('${u.id}','${this._esc(u.name)}')" title="Force user to set password on next login" style="opacity:0.8;">🔐</button>
-            <button class="btn-secondary btn-sm" onclick="App.resendWelcomeEmail('${u.id}','${this._esc(u.email)}')" title="Resend welcome email">✉</button>
-            <button class="btn-secondary btn-sm" onclick="App.showUserActivity('${u.id}','${this._esc(u.name)}')" title="View activity">📊</button>
+            <button class="btn-secondary btn-sm" onclick="App.showResetPasswordModal('${u.id}','${App._jsq(u.name)}')" title="Set new password for user">🔑</button>
+            <button class="btn-secondary btn-sm" onclick="App._forcePasswordChange('${u.id}','${App._jsq(u.name)}')" title="Force user to set password on next login" style="opacity:0.8;">🔐</button>
+            <button class="btn-secondary btn-sm" onclick="App.resendWelcomeEmail('${u.id}','${App._jsq(u.email)}')" title="Resend welcome email">✉</button>
+            <button class="btn-secondary btn-sm" onclick="App.showUserActivity('${u.id}','${App._jsq(u.name)}')" title="View activity">📊</button>
             <button class="${isActive?'btn-danger':'btn-secondary'} btn-sm" onclick="App.toggleUserActive('${u.id}',${isActive})">${isActive?'Deactivate':'Activate'}</button>
           </div>
         </td>
@@ -6363,7 +6389,7 @@ const App = {
     var apts = (r && r.success) ? r.appointments : [];
     var bc = (bcr && bcr.success) ? bcr.config : {};
     var bookingLink = bc.bookingLink || '';
-    var today = new Date().toISOString().split('T')[0];
+    var today = App._todayLocal();
     var todayApts = apts.filter(function(a){ return a.date === today && a.status !== 'cancelled'; });
     var upcomingApts = apts.filter(function(a){ return a.date > today && a.status !== 'cancelled'; });
     var cancelledApts = apts.filter(function(a){ return a.status === 'cancelled'; });
@@ -6415,7 +6441,7 @@ const App = {
         // Header
         '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;flex-wrap:wrap;gap:10px;">'+
           '<div><h2 style="margin:0;font-size:20px;font-weight:800;">📅 Appointments</h2>'+
-          (bookingLink?'<p style="margin:4px 0 0;font-size:12px;color:var(--text-dim);">Booking page: <a href="'+self._esc(bookingLink)+'" target="_blank" style="color:var(--accent);">'+self._esc(bookingLink)+'</a> &nbsp;<button onclick="navigator.clipboard.writeText(\''+self._esc(bookingLink)+'\').then(()=>App.showToast(\'Copied!\',\'success\'))" style="font-size:10px;padding:2px 8px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:5px;cursor:pointer;">Copy</button></p>':'')+'</div>'+
+          (bookingLink?'<p style="margin:4px 0 0;font-size:12px;color:var(--text-dim);">Booking page: <a href="'+self._esc(bookingLink)+'" target="_blank" style="color:var(--accent);">'+self._esc(bookingLink)+'</a> &nbsp;<button onclick="navigator.clipboard.writeText(\''+App._jsq(bookingLink)+'\').then(()=>App.showToast(\'Copied!\',\'success\'))" style="font-size:10px;padding:2px 8px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:5px;cursor:pointer;">Copy</button></p>':'')+'</div>'+
           '<div style="display:flex;gap:8px;">'+
             '<button onclick="App.navigate(\'settings\',{tab:\'booking-config\'})" style="font-size:12px;padding:7px 14px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:8px;cursor:pointer;color:var(--text-secondary);">⚙ Configure</button>'+
             '<button onclick="App._showNewAptModal()" style="font-size:12px;padding:7px 14px;background:var(--accent);border:none;border-radius:8px;cursor:pointer;color:#fff;font-weight:700;">+ New Appointment</button>'+
@@ -6479,7 +6505,7 @@ const App = {
         '<p style="font-size:13px;color:var(--text-secondary);">Current: <strong>'+currentDate+' at '+currentTime+'</strong></p>'+
         '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">'+
           '<div><label style="font-size:11px;font-weight:700;color:var(--text-dim);display:block;margin-bottom:4px;">NEW DATE *</label>'+
-            '<input id="rs_date" class="form-input" type="date" min="'+new Date().toISOString().split('T')[0]+'" value="'+currentDate+'"></div>'+
+            '<input id="rs_date" class="form-input" type="date" min="'+App._todayLocal()+'" value="'+currentDate+'"></div>'+
           '<div><label style="font-size:11px;font-weight:700;color:var(--text-dim);display:block;margin-bottom:4px;">NEW TIME *</label>'+
             '<input id="rs_time" class="form-input" type="time" value="'+currentTime+'"></div>'+
         '</div>'+
@@ -6508,7 +6534,7 @@ const App = {
   },
 
   _showNewAptModal: function() {
-    var today = new Date().toISOString().split('T')[0];
+    var today = App._todayLocal();
     this.openModal('New Appointment',
       '<div style="display:flex;flex-direction:column;gap:12px;">'+
         '<div><label style="font-size:11px;font-weight:700;color:var(--text-dim);display:block;margin-bottom:4px;">CUSTOMER NAME *</label><input id="na_name" class="form-input" placeholder="Full name"></div>'+
@@ -7090,7 +7116,7 @@ const App = {
     var blob = await res.blob();
     var a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'techtrack-backup-' + new Date().toISOString().split('T')[0] + '.json';
+    a.download = 'techtrack-backup-' + App._todayLocal() + '.json';
     a.click();
     self.showToast('Backup downloaded', 'success');
   },
@@ -7744,7 +7770,10 @@ const App = {
     var pane = document.getElementById('splitDetailPane');
     if (!pane) return;
     pane.innerHTML = '<div style="padding:24px;">' + App._skeleton(2,'ticket') + '</div>';
+    var reqId = self._splitReq = (self._splitReq || 0) + 1;
     var r = await self.callAsync('getTicketById', ticketId);
+    // Another ticket was opened while this one loaded: drop this (late) answer instead of showing the wrong ticket.
+    if (reqId !== self._splitReq) return;
     pane = document.getElementById('splitDetailPane'); // may have re-rendered (e.g. list refresh) while this was in flight
     if (!pane) return;
     if (!r || !r.success) { pane.innerHTML = '<div style="padding:24px;color:var(--critical);">Failed to load ticket.</div>'; return; }
@@ -7788,7 +7817,7 @@ const App = {
       '<div style="padding:16px 20px;">' + (threadHtml || '<div style="color:var(--text-dim);font-size:12px;">No messages yet.</div>') + '</div>' +
       '<div style="padding:12px 20px;border-top:1px solid var(--border);">' +
         '<textarea id="splitReplyText" class="form-textarea" placeholder="Type your reply…" style="width:100%;min-height:70px;box-sizing:border-box;margin-bottom:8px;"></textarea>' +
-        '<button onclick="App._sendSplitReply(\''+t.id+'\')" style="background:var(--accent);color:#0D0E14;border:none;border-radius:6px;padding:8px 18px;font-size:12px;font-weight:700;cursor:pointer;">Send Reply</button>' +
+        '<button id="splitReplyBtn" onclick="App._sendSplitReply(\''+t.id+'\')" style="background:var(--accent);color:#0D0E14;border:none;border-radius:6px;padding:8px 18px;font-size:12px;font-weight:700;cursor:pointer;">Send Reply</button>' +
       '</div></div></div>';
     self._loadCrmPanel(t.id, t.from, t.fromName);
   },
@@ -7797,7 +7826,22 @@ const App = {
     var ta = document.getElementById('splitReplyText');
     var text = ta ? ta.value.trim() : '';
     if (!text) return;
-    var r = await self.callAsync('replyToTicket', ticketId, text, false, 'k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
+    // One send at a time: a double-click (or a second click while the mail server is slow) used to email the customer twice.
+    if (self._splitSending) return;
+    self._splitSending = true;
+    var btn = document.getElementById('splitReplyBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; btn.style.opacity = '.6'; }
+    // The same text to the same ticket keeps the same key, so a retry after a lost answer is not sent twice by the server either.
+    var keySrc = ticketId + '|' + text;
+    if (self._splitKeySrc !== keySrc) { self._splitKeySrc = keySrc; self._splitKey = 'k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+    var r;
+    try { r = await self.callAsync('replyToTicket', ticketId, text, false, self._splitKey); }
+    finally {
+      self._splitSending = false;
+      var b2 = document.getElementById('splitReplyBtn');
+      if (b2) { b2.disabled = false; b2.textContent = 'Send Reply'; b2.style.opacity = ''; }
+    }
+    if (r && r.success) { self._splitKeySrc = null; }
     if (r && r.success && r.deliveryStatus === 'failed') {
       self.showToast('Saved in the ticket, but the email was NOT delivered: ' + String(r.warning || 'it was not accepted') + ' Open the ticket in the Inbox and press Retry.', 'error');
       self._renderSplitTicketDetail(ticketId);
@@ -7932,6 +7976,7 @@ const App = {
     var area = document.getElementById('contentArea');
     area.innerHTML = App._skeleton(3,'ticket');
 
+    var reqId = self._detailReq = (self._detailReq || 0) + 1;
     var [tRes, usersRes, devsRes, clsRes, stRes] = await Promise.all([
       self.callAsync('getTicketById', ticketId),
       self.callAsync('getUsers', true),
@@ -7939,6 +7984,9 @@ const App = {
       self.callAsync('getClassificationConfig'),
       self.callAsync('getStatusConfig')
     ]);
+    // A different ticket was opened while this one loaded: its later answer must not fill the page (an agent could
+    // then reply to the wrong customer).
+    if (reqId !== self._detailReq) return;
     if (stRes && stRes.success && stRes.statuses) {
       self._customStatuses = stRes.statuses.slice().sort(function(a,b){return (a.order||0)-(b.order||0);});
     }
@@ -8138,7 +8186,7 @@ const App = {
             <div style="display:flex;gap:6px;">
               <a href="mailto:${self._esc(t.from)}" style="font-size:11px;color:var(--accent);text-decoration:none;padding:4px 8px;border:1px solid var(--border-accent);border-radius:5px;">✉ Email</a>
               <button onclick="App._addTicketCC('${t.id}')" style="font-size:11px;color:var(--text-muted);border:1px solid var(--border);border-radius:5px;padding:4px 8px;background:none;cursor:pointer;">+ CC</button>
-              <button onclick="App._showCustomerHistory('${self._esc(t.from)}')" style="font-size:11px;color:var(--indigo,#6366F1);border:1px solid var(--indigo,#6366F1)44;border-radius:5px;padding:4px 8px;background:rgba(99,102,241,.08);cursor:pointer;" title="View customer history">📋 History</button>
+              <button onclick="App._showCustomerHistory('${App._jsq(t.from)}')" style="font-size:11px;color:var(--indigo,#6366F1);border:1px solid var(--indigo,#6366F1)44;border-radius:5px;padding:4px 8px;background:rgba(99,102,241,.08);cursor:pointer;" title="View customer history">📋 History</button>
             </div>
             <div id="stripeBillingPanel_${t.id}"></div>
             <div id="crmPanel_${t.id}"></div>
@@ -8203,7 +8251,7 @@ const App = {
               <div style="margin-bottom:8px;"><label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px;">Assigned To</label>
                 <select onchange="App.callAsync('assignTicket','${t.id}',this.value).then(()=>App.showToast('Assigned','success'))" class="form-select" style="font-size:12px;width:100%;">
                   <option value="">Unassigned</option>
-                  ${allAgents.map(u=>`<option value="${u.email}" ${t.assignedTo===u.email?'selected':''}>${u.name||u.email}</option>`).join('')}
+                  ${allAgents.map(u=>`<option value="${App._esc(u.email)}" ${t.assignedTo===u.email?'selected':''}>${App._esc(u.name||u.email)}</option>`).join('')}
                 </select>
               </div>
               <div><label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px;">Priority</label>
@@ -8221,7 +8269,7 @@ const App = {
               <div class="tkt-sb-subhead">Watchers</div>
               <div id="watchersPanel">
                 <div style="font-size:11px;color:var(--text-dim);margin-bottom:8px;">${(t.watchers||[]).map(w=>`<span style="display:inline-block;background:var(--bg-elevated);padding:2px 8px;border-radius:12px;margin:2px;">${w.split('@')[0]}</span>`).join('')||'No watchers'}</div>
-                <button id="watchBtn" onclick="App._toggleWatch('${t.id}')" style="font-size:11px;padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:${(t.watchers||[]).includes(self._currentUser?.email)?'var(--accent-dim)':'var(--bg-elevated)'};color:${(t.watchers||[]).includes(self._currentUser?.email)?'var(--accent)':'var(--text-muted)'};cursor:pointer;">${(t.watchers||[]).includes(self._currentUser?.email)?'👁 Watching':'+ Watch'}</button>
+                <button id="watchBtn" onclick="App._toggleWatch('${t.id}')" style="font-size:11px;padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:${(t.watchers||[]).includes(self.currentUser?.email)?'var(--accent-dim)':'var(--bg-elevated)'};color:${(t.watchers||[]).includes(self.currentUser?.email)?'var(--accent)':'var(--text-muted)'};cursor:pointer;">${(t.watchers||[]).includes(self.currentUser?.email)?'👁 Watching':'+ Watch'}</button>
               </div>
 
               <div class="tkt-sb-subhead">Linked Tickets</div>
@@ -9209,7 +9257,7 @@ const App = {
       if (el) el.innerHTML = '<div style="background:var(--low-dim);border:1px solid var(--low)44;border-radius:8px;padding:12px 14px;margin-top:4px;">'+
         '<div style="font-size:11px;font-weight:700;color:var(--low);margin-bottom:6px;">✅ Token generated — copy it now, it won\'t be shown again</div>'+
         '<code style="font-family:var(--font-mono);font-size:12px;word-break:break-all;color:var(--text-primary);">'+App._esc(r.token)+'</code>'+
-        '<button onclick="navigator.clipboard.writeText(\''+App._esc(r.token)+'\');App.showToast(\'Copied!\',\'success\')" style="margin-top:8px;display:block;font-size:11px;padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:var(--bg-elevated);cursor:pointer;">📋 Copy</button>'+
+        '<button onclick="navigator.clipboard.writeText(\''+App._jsq(r.token)+'\');App.showToast(\'Copied!\',\'success\')" style="margin-top:8px;display:block;font-size:11px;padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:var(--bg-elevated);cursor:pointer;">📋 Copy</button>'+
         '</div>';
       App.showToast('Token generated', 'success');
     } else { App.showToast('Failed to generate token', 'error'); }
@@ -9518,7 +9566,7 @@ const App = {
     var self = this;
     var r = await self.callAsync('getCannedResponses');
     var responses = (r && r.responses) || [];
-    var isAdmin = self._currentUser && self._currentUser.role === 'Admin';
+    var isAdmin = self.currentUser && self.currentUser.role === 'Admin';
     var html = `<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal" style="max-width:580px">
       <div class="modal-header"><span class="modal-title">⚡ Canned Responses</span><button class="modal-close" onclick="this.closest('.modal-overlay').remove()">×</button></div>
       <div class="modal-body" style="max-height:400px;overflow-y:auto;">
@@ -10185,7 +10233,7 @@ const App = {
               App._sRow('WhatsApp Business Number','International format e.g. +91XXXXXXXXXX',
                 '<input id="wa_integ_number" class="form-input" style="width:280px;font-family:var(--font-mono);" placeholder="+91XXXXXXXXXX" value="'+App._esc(waCfg2.number||'')+'">'),
               App._sRow('Twilio Webhook URL','Paste this in your Twilio console → When a message comes in',
-                '<div style="display:flex;gap:6px;align-items:center;"><input class="form-input" readonly style="width:280px;font-family:var(--font-mono);font-size:11px;background:var(--bg-elevated);" value="'+App._esc(waCfg2.webhookUrl||'')+'"><button onclick="navigator.clipboard.writeText(\''+App._esc(waCfg2.webhookUrl||'')+'\').then(function(){App.showToast(\'Copied!\',\'success\');})" class="btn-secondary btn-sm">Copy</button></div>'),
+                '<div style="display:flex;gap:6px;align-items:center;"><input class="form-input" readonly style="width:280px;font-family:var(--font-mono);font-size:11px;background:var(--bg-elevated);" value="'+App._esc(waCfg2.webhookUrl||'')+'"><button onclick="navigator.clipboard.writeText(\''+App._jsq(waCfg2.webhookUrl||'')+'\').then(function(){App.showToast(\'Copied!\',\'success\');})" class="btn-secondary btn-sm">Copy</button></div>'),
               '<div style="text-align:right;margin-top:12px;"><button onclick="App._saveWhatsAppInteg2()" class="btn-primary" style="background:#25D366;border-color:#25D366;">Save WhatsApp</button></div>'
             ]);
           })() +
@@ -10212,7 +10260,7 @@ const App = {
                 '<input id="sms_sid" class="form-input" style="width:280px;margin-bottom:6px;" placeholder="Account SID (optional)" value="'+App._esc(smsCfg.accountSid||'')+'"><br>'+
                 '<input id="sms_token" class="form-input" type="password" style="width:280px;" placeholder="'+(smsCfg.hasAuthToken?'•••••••••••••••• (saved)':'Auth Token (optional)')+'">'),
               App._sRow('Twilio Webhook URL','Paste in Twilio console → SMS → When a message comes in',
-                '<div style="display:flex;gap:6px;align-items:center;"><input class="form-input" readonly style="width:280px;font-family:var(--font-mono);font-size:11px;background:var(--bg-elevated);" value="'+App._esc(smsCfg.webhookUrl||'')+'"><button onclick="navigator.clipboard.writeText(\''+App._esc(smsCfg.webhookUrl||'')+'\').then(function(){App.showToast(\'Copied!\',\'success\');})" class="btn-secondary btn-sm">Copy</button></div>'),
+                '<div style="display:flex;gap:6px;align-items:center;"><input class="form-input" readonly style="width:280px;font-family:var(--font-mono);font-size:11px;background:var(--bg-elevated);" value="'+App._esc(smsCfg.webhookUrl||'')+'"><button onclick="navigator.clipboard.writeText(\''+App._jsq(smsCfg.webhookUrl||'')+'\').then(function(){App.showToast(\'Copied!\',\'success\');})" class="btn-secondary btn-sm">Copy</button></div>'),
               '<div style="text-align:right;margin-top:12px;"><button onclick="App._saveSmsConfig()" class="btn-primary">Save SMS</button></div>'
             ]);
           })() +
@@ -10250,7 +10298,7 @@ const App = {
                 '<div class="form-group"><label class="form-label">Knowlarity Number</label><input id="call_know_number" class="form-input" style="width:260px;" value="'+App._esc(callCfg.knowlarityNumber||'')+'"></div>'+
                 '<div class="form-group"><label class="form-label">API Key</label><input id="call_know_key" class="form-input" type="password" style="width:260px;" placeholder="'+(callCfg.hasKnowlarityKey?'•••••••••••••••• (saved)':'')+'"></div>'),
               App._sRow('Inbound Webhook URL','Paste in your provider\'s dashboard → call events / webhook settings',
-                '<div style="display:flex;gap:6px;align-items:center;"><input class="form-input" readonly style="width:280px;font-family:var(--font-mono);font-size:11px;background:var(--bg-elevated);" value="'+App._esc(callCfg.webhookUrl||'')+'"><button onclick="navigator.clipboard.writeText(\''+App._esc(callCfg.webhookUrl||'')+'\').then(function(){App.showToast(\'Copied!\',\'success\');})" class="btn-secondary btn-sm">Copy</button></div>'),
+                '<div style="display:flex;gap:6px;align-items:center;"><input class="form-input" readonly style="width:280px;font-family:var(--font-mono);font-size:11px;background:var(--bg-elevated);" value="'+App._esc(callCfg.webhookUrl||'')+'"><button onclick="navigator.clipboard.writeText(\''+App._jsq(callCfg.webhookUrl||'')+'\').then(function(){App.showToast(\'Copied!\',\'success\');})" class="btn-secondary btn-sm">Copy</button></div>'),
               '<div style="text-align:right;margin-top:12px;"><button onclick="App._saveCallingConfig()" class="btn-primary">Save Calling</button></div>'
             ]);
           })() +
@@ -10796,7 +10844,7 @@ const App = {
                 '<div style="font-size:11px;color:var(--text-dim);margin-bottom:10px;">Last event: '+(account.lastEventAt?App._relTime(account.lastEventAt):'none yet')+' · Webhook: '+App._esc(account.webhookStatus||'—')+'</div>'+
                 '<div style="display:flex;gap:6px;">'+
                   '<button onclick="App._testSocialConnection(\''+account.id+'\')" class="btn-secondary btn-sm">Test Connection</button>'+
-                  '<button onclick="App._disconnectSocialAccount(\''+account.id+'\',\''+App._esc(cap.label||platform)+'\')" class="btn-danger btn-sm">Disconnect</button>'+
+                  '<button onclick="App._disconnectSocialAccount(\''+account.id+'\',\''+App._jsq(cap.label||platform)+'\')" class="btn-danger btn-sm">Disconnect</button>'+
                 '</div>'
               :
                 '<div style="font-size:11px;color:var(--text-dim);margin-bottom:10px;">'+
@@ -11183,7 +11231,7 @@ const App = {
                     ['available','busy','away'].map(function(s){
                       var sc2=statusColors[s];
                       var active=a.status===s;
-                      return '<button onclick="App._adminSetAgentStatus(\''+App._esc(a.email)+'\',\''+s+'\')" '+
+                      return '<button onclick="App._adminSetAgentStatus(\''+App._jsq(a.email)+'\',\''+s+'\')" '+
                         'style="font-size:10px;font-weight:700;padding:4px 10px;border-radius:6px;cursor:pointer;'+
                         'background:'+(active?sc2+'20':'var(--bg-card)')+';'+
                         'color:'+(active?sc2:'var(--text-dim)')+';'+
@@ -11195,7 +11243,7 @@ const App = {
                   '</div>'+
                   '<div style="margin-left:auto;display:flex;gap:6px;">'+
                     (a.openTickets>0?
-                      '<button onclick="App._drainAgentQueue(\''+App._esc(a.email)+'\',\''+App._esc(a.name)+'\')" '+
+                      '<button onclick="App._drainAgentQueue(\''+App._jsq(a.email)+'\',\''+App._jsq(a.name)+'\')" '+
                       'style="font-size:11px;font-weight:600;padding:5px 12px;border-radius:6px;cursor:pointer;'+
                       'background:var(--medium-dim);color:var(--medium);border:1px solid var(--medium)44;" '+
                       'title="Return all their tickets to unassigned queue">'+
@@ -11290,7 +11338,7 @@ const App = {
           (bc.bookingLink?'<div style="background:var(--accent-dim);border:1px solid var(--border-accent);border-radius:10px;padding:12px 16px;margin-bottom:18px;display:flex;align-items:center;gap:10px;">'+
             '<span style="font-size:20px;">🔗</span>'+
             '<code style="font-size:12px;color:var(--accent);flex:1;word-break:break-all;">'+App._esc(bc.bookingLink)+'</code>'+
-            '<button onclick="navigator.clipboard.writeText(\''+App._esc(bc.bookingLink)+'\').then(()=>App.showToast(\'Copied!\',\'success\'))" class="btn-secondary btn-sm">Copy</button>'+
+            '<button onclick="navigator.clipboard.writeText(\''+App._jsq(bc.bookingLink)+'\').then(()=>App.showToast(\'Copied!\',\'success\'))" class="btn-secondary btn-sm">Copy</button>'+
             '<a href="'+App._esc(bc.bookingLink)+'" target="_blank" class="btn-secondary btn-sm" style="text-decoration:none;">Preview →</a>'+
           '</div>':'')+
           App._sSection('General Settings',[
@@ -12496,7 +12544,7 @@ const App = {
     else App.showToast('Failed: '+(r?.error||''), 'error');
   },
   _testBrandEmail: async function() {
-    var email = document.getElementById('be_email')?.value?.trim() || App._currentUser?.email;
+    var email = document.getElementById('be_email')?.value?.trim() || App.currentUser?.email;
     var btn = event.target; if(btn){btn.textContent='Sending...';btn.disabled=true;}
     var r = await App.callAsync('testBrandEmail', email);
     if(btn){btn.textContent='📤 Send Test Email';btn.disabled=false;}
@@ -12548,7 +12596,7 @@ const App = {
     var blob = new Blob([r.csv], {type:'text/csv'});
     var a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'issues-export-'+(new Date().toISOString().split('T')[0])+'.csv';
+    a.download = 'issues-export-'+(App._todayLocal())+'.csv';
     a.click();
     App.showToast('Downloaded '+r.count+' issues', 'success');
   },
@@ -12864,11 +12912,11 @@ const App = {
   // ── FOLLOW-UP SCHEDULER (Feature 8) ────────────────────────────────────────
   _showFollowUpModal: function(ticketId) {
     var today = new Date();today.setDate(today.getDate()+1);
-    var tomorrow = today.toISOString().split('T')[0];
+    var tomorrow = App._todayLocal(today);
     var html = '<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal" style="max-width:380px">'+
       '<div class="modal-header"><span class="modal-title">⏰ Schedule Follow-up</span><button class="modal-close" onclick="this.closest(\'.modal-overlay\').remove()">×</button></div>'+
       '<div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">'+
-        '<div><label class="form-label">Follow-up Date</label><input type="date" id="fu_date" class="form-input" value="'+tomorrow+'" min="'+new Date().toISOString().split('T')[0]+'"></div>'+
+        '<div><label class="form-label">Follow-up Date</label><input type="date" id="fu_date" class="form-input" value="'+tomorrow+'" min="'+App._todayLocal()+'"></div>'+
         '<div><label class="form-label">Note (optional)</label><input id="fu_note" class="form-input" placeholder="What to check / discuss..."></div>'+
       '</div>'+
       '<div class="modal-footer">'+
@@ -12893,7 +12941,7 @@ const App = {
       '<div class="modal-header"><span class="modal-title">📅 Promise Resolution Date</span><button class="modal-close" onclick="this.closest(\'.modal-overlay\').remove()">×</button></div>'+
       '<div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">'+
         '<div style="background:var(--accent-dim);border:1px solid var(--border-accent);border-radius:8px;padding:10px 14px;font-size:12px;color:var(--text-secondary);">Customer will receive an email confirming this promise date.</div>'+
-        '<div><label class="form-label">Promise Date</label><input type="date" id="sp_date" class="form-input" min="'+new Date().toISOString().split('T')[0]+'"></div>'+
+        '<div><label class="form-label">Promise Date</label><input type="date" id="sp_date" class="form-input" min="'+App._todayLocal()+'"></div>'+
         '<div><label class="form-label">Time (optional)</label><input type="time" id="sp_time" class="form-input"></div>'+
       '</div>'+
       '<div class="modal-footer">'+
@@ -12924,7 +12972,7 @@ const App = {
 
   // ── APPOINTMENT CALENDAR (Feature 2) ─────────────────────────────────────
   _showAgentCalendar: async function() {
-    var today = new Date().toISOString().split('T')[0];
+    var today = App._todayLocal();
     var r = await App.callAsync('getAgentCalendar', App.currentUser?.email, today.substring(0,7));
     var apts = (r&&r.appointments)||[];
     var html = '<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal" style="max-width:600px">'+
@@ -13026,13 +13074,13 @@ const App = {
           (h.linkedIdentifiers||[email]).map(function(id){
             var canUnlink=(h.linkedIdentifiers||[]).length>1;
             return '<span style="display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;padding:4px 6px 4px 10px;border-radius:20px;background:var(--accent-dim);color:var(--accent);">'+App._esc(id)+
-              (canUnlink?'<span onclick="App._unlinkCustomerIdentity(\''+App._esc(id)+'\',\''+App._esc(email)+'\')" title="Unlink" style="cursor:pointer;font-weight:800;padding:0 4px;">×</span>':'')+
+              (canUnlink?'<span onclick="App._unlinkCustomerIdentity(\''+App._jsq(id)+'\',\''+App._jsq(email)+'\')" title="Unlink" style="cursor:pointer;font-weight:800;padding:0 4px;">×</span>':'')+
             '</span>';
           }).join('')+
         '</div>'+
         '<div style="display:flex;gap:8px;margin-bottom:16px;">'+
           '<input id="linkIdentInput" class="form-input" style="flex:1;font-size:12px;" placeholder="Link another email or phone number for this customer…">'+
-          '<button onclick="App._linkCustomerIdentity(\''+App._esc(email)+'\')" style="background:var(--bg-elevated);border:1px solid var(--border);color:var(--text-secondary);border-radius:6px;padding:7px 14px;font-size:12px;cursor:pointer;white-space:nowrap;">🔗 Link</button>'+
+          '<button onclick="App._linkCustomerIdentity(\''+App._jsq(email)+'\')" style="background:var(--bg-elevated);border:1px solid var(--border);color:var(--text-secondary);border-radius:6px;padding:7px 14px;font-size:12px;cursor:pointer;white-space:nowrap;">🔗 Link</button>'+
         '</div>'+
         // Recent tickets
         '<div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--text-dim);margin-bottom:8px;">Recent Tickets</div>'+
@@ -13072,14 +13120,14 @@ const App = {
           return '<div style="background:var(--medium-dim);border:1px solid var(--medium)33;border-radius:7px;padding:8px 12px;display:flex;gap:8px;">'+
             '<div style="flex:1;"><div style="font-size:12px;color:var(--text-primary);">'+App._esc(n.note)+'</div>'+
             '<div style="font-size:10px;color:var(--text-dim);margin-top:3px;">'+App._esc(n.byName)+' · '+n.at.split('T')[0]+'</div></div>'+
-            '<button onclick="App._deleteCustomerNote(\''+App._esc(email)+'\',\''+n.id+'\',this)" style="background:none;border:none;color:var(--critical);cursor:pointer;font-size:14px;padding:0 4px;">×</button>'+
+            '<button onclick="App._deleteCustomerNote(\''+App._jsq(email)+'\',\''+n.id+'\',this)" style="background:none;border:none;color:var(--critical);cursor:pointer;font-size:14px;padding:0 4px;">×</button>'+
           '</div>';
         }).join('')+
         (h.notes&&h.notes.length?'':'<div style="color:var(--text-dim);font-size:12px;">No notes yet.</div>')+
         '</div>'+
         '<div style="display:flex;gap:8px;">'+
-          '<input id="newCustNote" class="form-input" style="flex:1;font-size:12px;" placeholder="Add private note about this customer..." onkeydown="if(event.key===\'Enter\')App._addCustomerNote(\''+App._esc(email)+'\')">'+
-          '<button onclick="App._addCustomerNote(\''+App._esc(email)+'\')" class="btn-primary" style="font-size:12px;padding:7px 14px;">Add Note</button>'+
+          '<input id="newCustNote" class="form-input" style="flex:1;font-size:12px;" placeholder="Add private note about this customer..." onkeydown="if(event.key===\'Enter\')App._addCustomerNote(\''+App._jsq(email)+'\')">'+
+          '<button onclick="App._addCustomerNote(\''+App._jsq(email)+'\')" class="btn-primary" style="font-size:12px;padding:7px 14px;">Add Note</button>'+
         '</div>'+
       '</div>'+
     '</div></div>';
@@ -13131,9 +13179,9 @@ const App = {
     var html = '<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal" style="max-width:420px">'+
       '<div class="modal-header"><span class="modal-title">🔒 Enable Two-Factor Auth</span><button class="modal-close" onclick="this.closest(\'.modal-overlay\').remove()">×</button></div>'+
       '<div class="modal-body" style="text-align:center;">'+
-        '<p style="font-size:13px;color:var(--text-muted);margin-bottom:14px;">Scan this QR code with Google Authenticator or Authy</p>'+
-        '<img src="'+r.qrUrl+'" alt="QR Code" style="width:200px;height:200px;border-radius:8px;margin-bottom:12px;">'+
-        '<div style="font-size:11px;color:var(--text-dim);margin-bottom:14px;">Or enter manually: <code style="color:var(--accent);">'+r.secret+'</code></div>'+
+        '<p style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">In Google Authenticator or Authy, choose <b>Enter a setup key</b> and type this key (time-based):</p>'+
+        '<div style="font-family:var(--font-mono);font-size:15px;letter-spacing:2px;color:var(--accent);word-break:break-all;background:var(--bg-elevated);padding:10px;border-radius:8px;margin-bottom:8px;">'+App._esc(String(r.secret).replace(/(.{4})/g,'$1 ').trim())+'</div>'+
+        '<div style="font-size:12px;margin-bottom:14px;"><a href="'+App._esc(r.otpauthUrl)+'">On this phone? Tap to open your authenticator app</a></div>'+
         '<div><label class="form-label">Enter 6-digit code to verify</label><input id="tfa_code" class="form-input" type="number" placeholder="123456" maxlength="6" style="text-align:center;font-size:18px;letter-spacing:6px;"></div>'+
       '</div>'+
       '<div class="modal-footer"><button class="btn-secondary" onclick="this.closest(\'.modal-overlay\').remove()">Cancel</button>'+
@@ -13551,7 +13599,7 @@ const App = {
             <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:8px;">Twilio Webhook URL <span style="font-weight:400;color:var(--text-dim);">— paste this in your Twilio console</span></label>
             <div style="display:flex;gap:8px;align-items:center;">
               <input class="form-input" value="${self._esc(cfg.webhookUrl||'')}" readonly style="flex:1;box-sizing:border-box;font-family:var(--font-mono);font-size:12px;background:var(--bg-elevated);cursor:text;">
-              <button onclick="navigator.clipboard.writeText('${self._esc(cfg.webhookUrl||'')}').then(()=>App.showToast('Copied!','success'))" style="background:var(--bg-elevated);border:1px solid var(--border);border-radius:6px;padding:8px 14px;font-size:12px;font-weight:600;color:var(--text-secondary);cursor:pointer;white-space:nowrap;">📋 Copy</button>
+              <button onclick="navigator.clipboard.writeText('${App._jsq(cfg.webhookUrl||'')}').then(()=>App.showToast('Copied!','success'))" style="background:var(--bg-elevated);border:1px solid var(--border);border-radius:6px;padding:8px 14px;font-size:12px;font-weight:600;color:var(--text-secondary);cursor:pointer;white-space:nowrap;">📋 Copy</button>
             </div>
           </div>
 
@@ -14635,7 +14683,7 @@ const App = {
     html += '<input id="integ_wa_number" class="form-input" placeholder="+91XXXXXXXXXX" value="'+self._esc(waCfg.number||'')+'" style="font-family:var(--font-mono);"></div>';
     html += '<div class="form-group"><label class="form-label">Twilio Webhook URL <span style="font-weight:400;color:var(--text-dim);">— paste in Twilio console</span></label>';
     html += '<div style="display:flex;gap:8px;"><input class="form-input" readonly value="'+self._esc(waCfg.webhookUrl||'')+'" style="flex:1;font-family:var(--font-mono);font-size:11px;background:var(--bg-elevated);">';
-    html += '<button onclick="navigator.clipboard.writeText(\''+self._esc(waCfg.webhookUrl||'')+'\').then(function(){App.showToast(\'Copied!\',\'success\');})" class="btn-secondary btn-sm">Copy</button></div></div>';
+    html += '<button onclick="navigator.clipboard.writeText(\''+App._jsq(waCfg.webhookUrl||'')+'\').then(function(){App.showToast(\'Copied!\',\'success\');})" class="btn-secondary btn-sm">Copy</button></div></div>';
     html += '<div style="margin-top:8px;"><button class="btn-primary btn-sm" onclick="App._saveWhatsAppInteg()">Save WhatsApp</button></div></div>';
 
     // Webhook Alerts (WhatsApp/Telegram)
@@ -15098,7 +15146,7 @@ const App = {
     var modal = document.getElementById('modal');
     var body = document.getElementById('modal-body');
     if (!modal || !body) return;
-    var today = new Date().toISOString().split('T')[0];
+    var today = App._todayLocal();
     var twoWeeks = new Date(Date.now() + 14*24*3600000).toISOString().split('T')[0];
     body.innerHTML =
       '<h3 style="margin:0 0 16px;color:var(--text-primary);">Create Sprint</h3>' +
@@ -15763,7 +15811,7 @@ const App = {
         var apts = (apr&&apr.appointments)||[];
         var bc2 = (bcr2&&bcr2.success)?bcr2.config:{};
         var bookingLink2 = bc2.bookingLink||'';
-        var today = new Date().toISOString().split('T')[0];
+        var today = App._todayLocal();
         var todayApts   = apts.filter(function(a){return a.date===today&&a.status!=='cancelled'&&a.status!=='no-show';});
         var upcomingApts= apts.filter(function(a){return a.date>today&&a.status!=='cancelled'&&a.status!=='no-show';});
         var confirmedApts= apts.filter(function(a){return a.status==='confirmed';});
@@ -15830,7 +15878,7 @@ const App = {
                 '<div style="display:flex;align-items:center;gap:8px;">'+
                   '<span style="font-size:12px;color:var(--text-dim);">🔗</span>'+
                   '<a href="'+App._esc(bookingLink2)+'" target="_blank" style="font-size:12px;color:var(--accent);font-weight:600;text-decoration:none;">'+App._esc(bookingLink2)+'</a>'+
-                  '<button onclick="navigator.clipboard.writeText(\''+App._esc(bookingLink2)+'\').then(()=>App.showToast(\'Copied!\',\'success\'))" style="font-size:10px;padding:2px 8px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:5px;cursor:pointer;color:var(--text-secondary);">Copy</button>'+
+                  '<button onclick="navigator.clipboard.writeText(\''+App._jsq(bookingLink2)+'\').then(()=>App.showToast(\'Copied!\',\'success\'))" style="font-size:10px;padding:2px 8px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:5px;cursor:pointer;color:var(--text-secondary);">Copy</button>'+
                 '</div>':
                 '<div style="font-size:12px;color:var(--critical);">⚠ Booking not enabled — <a href="#" onclick="App.navigate(\'settings\',{tab:\'booking-config\'})" style="color:var(--accent);">Configure now →</a></div>')+
             '</div>'+
@@ -16040,7 +16088,7 @@ const App = {
               '<td style="padding:9px 14px;font-size:11px;">'+trendArrow+'</td>'+
               '<td style="padding:9px 14px;"><span style="font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px;background:'+(riskColor[c.churnRisk]||'var(--text-dim)')+'22;color:'+(riskColor[c.churnRisk]||'var(--text-dim)')+';text-transform:uppercase;">'+c.churnRisk+'</span></td>'+
               '<td style="padding:9px 14px;font-size:11px;color:var(--text-dim);">'+(c.lastContact||'').split('T')[0]+'</td>'+
-              '<td style="padding:9px 14px;"><button onclick="App._toggleCustomerSentimentDetail(\''+App._esc(c.email)+'\',this)" class="btn-secondary btn-sm">View Trend</button></td>'+
+              '<td style="padding:9px 14px;"><button onclick="App._toggleCustomerSentimentDetail(\''+App._jsq(c.email)+'\',this)" class="btn-secondary btn-sm">View Trend</button></td>'+
             '</tr><tr id="sentDetail_'+i+'" style="display:none;"><td colspan="7" style="padding:0;"></td></tr>';
           }).join('')+
           '</tbody></table></div>');
@@ -16168,7 +16216,7 @@ const App = {
       '<div class="modal-header" style="flex-shrink:0;">'+
         '<span class="modal-title">📊 '+App._esc(title)+'</span>'+
         '<div style="display:flex;gap:8px;align-items:center;">'+
-          '<button onclick="App._drillDownToList('+JSON.stringify(JSON.stringify(filter||{}))+',\''+App._esc(title)+'\')" class="btn-secondary btn-sm">Open in Issues →</button>'+
+          '<button onclick="App._drillDownToList('+JSON.stringify(JSON.stringify(filter||{}))+',\''+App._jsq(title)+'\')" class="btn-secondary btn-sm">Open in Issues →</button>'+
           '<button class="modal-close" onclick="this.closest(\'.modal-overlay\').remove()">×</button>'+
         '</div>'+
       '</div>'+
@@ -16271,7 +16319,7 @@ const App = {
     if (r && r.success) {
       var blob = new Blob([r.csv], {type:'text/csv'});
       var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-      a.download = 'all-issues-'+new Date().toISOString().split('T')[0]+'.csv';
+      a.download = 'all-issues-'+App._todayLocal()+'.csv';
       a.click();
       App.showToast('Issues exported', 'success');
     }
@@ -16286,7 +16334,7 @@ const App = {
     var csv = [headers.join(',')].concat(rows).join('\n');
     var blob = new Blob([csv], {type:'text/csv'});
     var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-    a.download = 'user-performance-'+new Date().toISOString().split('T')[0]+'.csv';
+    a.download = 'user-performance-'+App._todayLocal()+'.csv';
     a.click();
     App.showToast('Report exported', 'success');
   },
@@ -16778,11 +16826,11 @@ const App = {
     var self = this;
     var usersR = await self.callAsync('getUsers', true);
     var users = (usersR && usersR.success) ? usersR.users : [];
-    var opts = users.map(function(u){ return '<option value="' + u.email + '" data-name="' + u.name + '">' + (u.name||u.email) + '</option>'; }).join('');
+    var opts = users.map(function(u){ return '<option value="' + App._esc(u.email) + '" data-name="' + App._esc(u.name) + '">' + App._esc(u.name||u.email) + '</option>'; }).join('');
     var modal = document.getElementById('modal');
     var body = document.getElementById('modal-body');
     if (!modal||!body) return;
-    var today = new Date().toISOString().split('T')[0];
+    var today = App._todayLocal();
     var week = new Date(Date.now()+7*24*3600000).toISOString().split('T')[0];
     body.innerHTML = '<h3 style="margin:0 0 16px;color:var(--text-primary);">Add On-Call Entry</h3>' +
       '<div class="form-group"><label class="form-label">Team Member</label><select id="ocUser" class="form-select">' + opts + '</select></div>' +
@@ -16887,7 +16935,7 @@ const App = {
     var area = document.getElementById('contentArea');
     area.innerHTML = App._skeleton(4,'table');
         var fromDate = new Date(Date.now() - 7*24*3600000).toISOString().split('T')[0];
-    var toDate   = new Date().toISOString().split('T')[0];
+    var toDate   = App._todayLocal();
     var html = '<div style="max-width:800px">';
     html += '<div class="card mb-16"><div class="card-title mb-12">Generate Release Notes</div>';
     html += '<div class="form-grid-2">';
@@ -17662,7 +17710,7 @@ const App = {
         '<div class="form-group"><label class="form-label">Hours Spent</label>' +
         '<input id="logHours" class="form-input" type="number" min="0.5" max="24" step="0.5" value="1" placeholder="1.5"></div>' +
         '<div class="form-group"><label class="form-label">Date</label>' +
-        '<input id="logDate" class="form-input" type="date" value="' + new Date().toISOString().split('T')[0] + '"></div>' +
+        '<input id="logDate" class="form-input" type="date" value="' + App._todayLocal() + '"></div>' +
       '</div>' +
       '<div class="form-group"><label class="form-label">Work Note</label>' +
       '<input id="logNote" class="form-input" placeholder="What did you work on?"></div>' +
@@ -17677,7 +17725,7 @@ const App = {
     var self = this;
     var hours = parseFloat((document.getElementById('logHours')||{}).value || 0);
     var note  = (document.getElementById('logNote')||{}).value || '';
-    var date  = (document.getElementById('logDate')||{}).value || new Date().toISOString().split('T')[0];
+    var date  = (document.getElementById('logDate')||{}).value || App._todayLocal();
     if (!hours || hours <= 0) { self.showToast('Enter valid hours','warning'); return; }
     var r = await self.callAsync('logTime', issueId, hours, note, date);
     if (r && r.success) {
@@ -18693,7 +18741,7 @@ const App = {
     if (tabId === 'sla_report' && !self._adminSLALoaded) {
       self._adminSLALoaded = true;
       var t30 = new Date(Date.now()-30*24*3600000).toISOString().split('T')[0];
-      var today = new Date().toISOString().split('T')[0];
+      var today = App._todayLocal();
       self.callAsync('getSLAComplianceReport', t30, today).then(function(r) {
         var el = document.getElementById('slaReportContent');
         if (!el) return;
@@ -18933,7 +18981,7 @@ const App = {
     var blob = new Blob([atob(r.csv)], {type:'text/csv'});
     var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
-    a.href = url; a.download = 'techtrack-issues-'+new Date().toISOString().split('T')[0]+'.csv';
+    a.href = url; a.download = 'techtrack-issues-'+App._todayLocal()+'.csv';
     a.click(); URL.revokeObjectURL(url);
     self.showToast('Downloaded '+r.count+' issues','success');
   },
@@ -19399,7 +19447,7 @@ App.renderWorkloadBoard = async function() {
       var barBg = dev.capacityPct > 85 ? '#ff475733' : dev.capacityPct > 60 ? '#f5a62333' : '#2ed57333';
       var topIssues = (dev.issues || []).slice(0,3).map(function(i) {
         return '<div style="padding:3px 0;font-size:11px;color:var(--text-secondary);cursor:pointer;" onclick="App.navigate(\'issue-detail\',{id:\'' + i.id + '\'})">' +
-          '<span class="issue-id" style="font-size:10px;">' + i.id + '</span> ' + (i.title||'').substring(0,40) + '</div>';
+          '<span class="issue-id" style="font-size:10px;">' + i.id + '</span> ' + App._esc((i.title||'').substring(0,40)) + '</div>';
       }).join('');
       return '<div class="card" style="border-color:' + (dev.slaAtRisk > 0 ? 'var(--critical-dim)' : 'var(--border)') + ';">' +
         '<div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px;">' +
@@ -19555,7 +19603,7 @@ App.renderSLAForecastWidget = async function(containerEl) {
       var rColor = p.riskScore >= 90 ? 'var(--critical)' : p.riskScore >= 70 ? 'var(--accent)' : 'var(--text-muted)';
       return '<div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--border);font-size:11px;">' +
         '<span class="issue-id" onclick="App.navigate(\'issue-detail\',{id:\'' + p.issueId + '\'})" style="cursor:pointer;">' + p.issueId + '</span>' +
-        '<span style="flex:1;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + p.title + '</span>' +
+        '<span style="flex:1;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + App._esc(p.title) + '</span>' +
         '<div style="width:40px;height:6px;border-radius:3px;background:var(--bg-elevated);overflow:hidden;flex-shrink:0;">' +
         '<div style="height:100%;width:' + p.riskScore + '%;background:' + rColor + ';"></div></div>' +
         '<span style="font-family:var(--font-mono);font-weight:700;color:' + rColor + ';width:30px;text-align:right;">' + p.riskScore + '</span>' +
@@ -21152,7 +21200,7 @@ const QuickFilters = {
 
 // Patch App to support quick filters
 App._applyQuickFilter = function(key) {
-  var userEmail = App._currentUser && App._currentUser.email;
+  var userEmail = App.currentUser && App.currentUser.email;
   var filters = {
     'my-issues': function(i) { return i.assignedTo === userEmail || i.raisedBy === userEmail; },
     'critical': function(i) { return i.priority === 'Critical'; },
@@ -21234,7 +21282,7 @@ const BatchOps = {
     if (this._selected.size === 0) return;
     var devs = await App.callAsync('getDevelopers', {});
     if (!devs || !devs.developers) return;
-    var opts = devs.developers.map(function(d) { return '<option value="' + d.email + '">' + d.name + '</option>'; }).join('');
+    var opts = devs.developers.map(function(d) { return '<option value="' + App._esc(d.email) + '">' + App._esc(d.name) + '</option>'; }).join('');
     var html = '<div class="modal-overlay" onclick="if(event.target===this)this.remove()">' +
       '<div class="modal"><div class="modal-header"><span class="modal-title">Assign ' + this._selected.size + ' Issues</span>' +
       '<button class="modal-close" onclick="this.closest(\'.modal-overlay\').remove()">×</button></div>' +
@@ -21372,13 +21420,13 @@ App.copyIssueLink = function(issueId, btn) {
 App.watchIssue = async function(issueId, btn) {
   var isWatching = btn && btn.classList.contains('watching');
   if (isWatching) {
-    var r = await App.callAsync('removeWatcher', issueId, App._currentUser && App._currentUser.email);
+    var r = await App.callAsync('removeWatcher', issueId, App.currentUser && App.currentUser.email);
     if (r && r.success) {
       if (btn) { btn.classList.remove('watching'); btn.innerHTML = '🔔 Watch'; }
       App.showToast('Unwatched issue', 'info');
     }
   } else {
-    var r2 = await App.callAsync('addWatcher', issueId, App._currentUser && App._currentUser.email);
+    var r2 = await App.callAsync('addWatcher', issueId, App.currentUser && App.currentUser.email);
     if (r2 && r2.success) {
       if (btn) { btn.classList.add('watching'); btn.innerHTML = '🔔 Watching'; }
       App.showToast('Watching issue — you\'ll be notified of updates', 'success');
@@ -21650,7 +21698,7 @@ const RowPreview = {
 
 // ── TAKE THIS BUTTON (Assign to Me) ───────────────────────────────
 App.takeThisIssue = async function(issueId) {
-  var email = App._currentUser && App._currentUser.email;
+  var email = App.currentUser && App.currentUser.email;
   if (!email) { App.showToast('Could not detect your account', 'error'); return; }
   var r = await App.callAsync('assignIssue', issueId, email);
   if (r && r.success) {
@@ -22260,7 +22308,7 @@ App.renderGoodMorning = async function(containerId) {
   var container = document.getElementById(containerId);
   if (!container) return;
 
-  var cu = App.currentUser || App._currentUser;
+  var cu = App.currentUser || App.currentUser;
   var name = (cu && cu.name) || 'there';
   var firstName = name.split(' ')[0];
   var h = new Date().getHours();
@@ -22529,7 +22577,7 @@ App.renderNovaBentoDashboard = async function() {
 
   var assignedIssues = [];
   try {
-    var _cu = App.currentUser || App._currentUser;
+    var _cu = App.currentUser || App.currentUser;
     var ai = await App.callAsync('getIssues', { assignedTo: _cu && _cu.email });
     if (ai && ai.success) assignedIssues = ai.issues.filter(function(i) { return !['Resolved','Closed'].includes(i.status); }).slice(0,4);
   } catch(e) {}
@@ -22915,7 +22963,7 @@ App.renderDashboardV3 = async function() {
   if (!area) return;
   area.innerHTML = '<div class="rv"><div class="rv-grid rv-grid--kpi">' + [1, 2, 3, 4, 5].map(function() { return RV.card({ body: RV.skeleton(3) }); }).join('') + '</div></div>';
 
-  var cu = self.currentUser || self._currentUser || {};
+  var cu = self.currentUser || self.currentUser || {};
   var first = String(cu.name || 'there').split(' ')[0];
   var h = new Date().getHours();
   var greet = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
@@ -23090,7 +23138,7 @@ App._shellSync = function(page) {
 App._shellRenderProfile = function() {
   var menu = document.getElementById('shellProfileMenu'), av = document.getElementById('shellAvatar');
   if (!menu || !av || !window.RV) return;
-  var cu = App.currentUser || App._currentUser || {};
+  var cu = App.currentUser || App.currentUser || {};
   var name = cu.name || cu.email || 'Account';
   av.textContent = String(name).trim().charAt(0).toUpperCase() || 'A';
   var dark = Themes && Themes.current === 'resolvo-dark';

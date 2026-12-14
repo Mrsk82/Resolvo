@@ -274,7 +274,52 @@ app.set('trust proxy',1); // trust ngrok/Railway proxy for req.ip
 function hashPwd(plain){return bcrypt.hashSync(plain,10);}
 // Random one-time password for invited users / new brand admins (never derived from the email address).
 function _genTempPassword(){return require('crypto').randomBytes(9).toString('base64url');}
-function sanitize(v){if(typeof v!=='string')return v;return v.replace(/<script[\s\S]*?<\/script>/gi,'').replace(/<[^>]*on\w+\s*=\s*["'][^"']*["'][^>]*>/gi,'').replace(/javascript:/gi,'');}
+// Defence in depth only (pages must still escape). Also catches handlers written without quotes, e.g. <img src=x onerror=alert(1)>.
+function sanitize(v){if(typeof v!=='string')return v;return v.replace(/<script[\s\S]*?<\/script>/gi,'').replace(/<[^>]*[\s\/"']on\w+\s*=[^>]*>/gi,'').replace(/<\s*(iframe|object|embed|svg|math)\b[^>]*>/gi,'').replace(/javascript:/gi,'');}
+// ── Outbound URL check (no server-side requests to private addresses) ─────────
+// A workspace-supplied URL must be http(s) and every address its host name resolves to must be public: not loopback,
+// private, link-local (cloud metadata 169.254.x), carrier-grade NAT, multicast or reserved. Otherwise anyone who
+// signs up could make the server fetch e.g. http://127.0.0.1:3500/ (other services on the VPS) and read the answer.
+function _isPrivateIp(ip){
+  ip=String(ip||'').toLowerCase();
+  if(ip.startsWith('::ffff:'))ip=ip.slice(7);
+  const v4=ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if(v4){const[a,b]=[+v4[1],+v4[2]];
+    return a===0||a===10||a===127||(a===100&&b>=64&&b<=127)||(a===169&&b===254)||(a===172&&b>=16&&b<=31)||(a===192&&b===168)||(a===192&&b===0)||(a===198&&(b===18||b===19))||a>=224;}
+  return ip==='::'||ip==='::1'||/^f[cd]/.test(ip)||/^fe[89ab]/.test(ip)||ip.startsWith('ff');
+}
+async function _publicUrlCheck(raw){
+  let u;try{u=new URL(String(raw||'').trim());}catch(e){return{ok:false,error:'That Base URL is not a valid address.'};}
+  if(!['http:','https:'].includes(u.protocol))return{ok:false,error:'The Base URL must start with https:// (or http://).'};
+  const host=u.hostname.replace(/^\[|\]$/g,'');
+  if(!host||/^localhost$/i.test(host)||/\.(local|internal|localhost)$/i.test(host))return{ok:false,error:'The Base URL must be a public internet address.'};
+  let addrs;try{addrs=await require('dns').promises.lookup(host,{all:true});}catch(e){return{ok:false,error:'Could not find that Base URL host ('+host+').'};}
+  if(!addrs.length||addrs.some(a=>_isPrivateIp(a.address)))return{ok:false,error:'The Base URL must be a public internet address, not a private or internal one.'};
+  return{ok:true};
+}
+// ── TOTP (two-factor codes, RFC 6238) ──────────────────────────────────────────
+// Node has no 'base32' Buffer encoding, so the old code always threw and 2FA could never be switched on.
+const _B32='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function _b32encode(buf){let bits=0,val=0,out='';for(const b of buf){val=(val<<8)|b;bits+=8;while(bits>=5){out+=_B32[(val>>>(bits-5))&31];bits-=5;}}if(bits>0)out+=_B32[(val<<(5-bits))&31];return out;}
+function _b32decode(s){s=String(s||'').toUpperCase().replace(/[^A-Z2-7]/g,'');let bits=0,val=0;const out=[];for(const c of s){val=(val<<5)|_B32.indexOf(c);bits+=5;if(bits>=8){out.push((val>>>(bits-8))&255);bits-=8;}}return Buffer.from(out);}
+function _totpAt(secret,step){const msg=Buffer.alloc(8);msg.writeBigInt64BE(BigInt(step),0);const h=require('crypto').createHmac('sha1',_b32decode(secret)).update(msg).digest();const o=h[h.length-1]&0xf;return String(((h[o]&0x7f)<<24|h[o+1]<<16|h[o+2]<<8|h[o+3])%1000000).padStart(6,'0');}
+// Accepts the code for now and one 30-second step either side (clock drift).
+function _totpOk(secret,code){code=String(code||'').replace(/\s/g,'');if(!/^\d{6}$/.test(code)||!secret)return false;const t=Math.floor(Date.now()/30000);return[t-1,t,t+1].some(s=>_totpAt(secret,s)===code);}
+// What other people in the workspace may see about a user: never the password hash, 2FA secret or API token hash.
+function _publicUser(u){const o={...u};delete o.passwordHash;delete o.twoFASecret;delete o.twoFAPendingSecret;delete o.apiTokenHash;delete o.apiToken;return o;}
+// Workspace settings that hold passwords or keys. They are never sent to the browser; the browser is only told whether each is set.
+const SECRET_SETTING_RE=/(PASS|PASSWORD|TOKEN|SECRET|API_KEY|PRIVATE_KEY)$/i;
+// Settings only an Admin should see at all (they reveal where alerts go).
+const ADMIN_SETTING_KEYS=new Set(['SLACK_WEBHOOK_URL','WEBHOOK_ALERT_URL','EXTERNAL_API_BASE_URL','EXTERNAL_API_USER']);
+function _settingsFor(settings,role){
+  const out={},set={};
+  for(const [k,v] of Object.entries(settings||{})){
+    if(SECRET_SETTING_RE.test(k)){set[k]=!!(v&&v!=='false');continue;}
+    if(role!=='Admin'&&ADMIN_SETTING_KEYS.has(k))continue;
+    out[k]=v;
+  }
+  return{settings:out,secretsSet:set};
+}
 function sanitizeObj(obj){if(!obj||typeof obj!=='object')return obj;const out={};for(const k of Object.keys(obj))out[k]=typeof obj[k]==='string'?sanitize(obj[k]):obj[k];return out;}
 function checkPwd(plain,hash){
   if(!hash||!plain)return false;
@@ -290,6 +335,11 @@ function isRateLimited(ip){
   return++loginAttempts[k].count>5;
 }
 function clearRateLimit(ip){delete loginAttempts[ip||'unknown'];}
+// Login: only FAILED tries count, per IP (20) and per email address (5). A good login clears only that
+// address's count, so logging into your own account no longer resets the counter for guessing someone else's.
+function _rlBlocked(k,max){const e=loginAttempts[k];return !!(e&&Date.now()<=e.resetAt&&e.count>=max);}
+function _rlFail(k){const now=Date.now();if(!loginAttempts[k]||now>loginAttempts[k].resetAt)loginAttempts[k]={count:0,resetAt:now+900000};loginAttempts[k].count++;}
+setInterval(()=>{const now=Date.now();for(const k of Object.keys(loginAttempts))if(now>loginAttempts[k].resetAt)delete loginAttempts[k];},600000).unref();
 
 // ── Session expiry (8h default, 30 days with remember-me) ─────────────────────
 const SESSION_8H=8*3600000, SESSION_30D=30*24*3600000;
@@ -297,6 +347,8 @@ function getSessionUser(req){
   const t=req.headers['x-session-token'];
   if(!t||!sessions[t])return null;
   if(sessions[t].expiresAt&&Date.now()>sessions[t].expiresAt){delete sessions[t];return null;}
+  // Sliding expiry: a session that is in use keeps going; one left idle for its whole ttl ends.
+  if(sessions[t].ttl)sessions[t].expiresAt=Date.now()+sessions[t].ttl;
   return sessions[t];
 }
 
@@ -417,6 +469,8 @@ function writeOwner(d,opts){
   const tmp=OWNER_PATH+'.tmp';
   fs.writeFileSync(tmp,JSON.stringify(g.data,null,2),'utf8');
   fs.renameSync(tmp,OWNER_PATH);
+  // A workspace that is no longer active (suspended, pending, deleted) loses its signed-in sessions at once.
+  try{const off=new Set((g.data.brands||[]).filter(b=>b.status!=='active').map(b=>b.slug));if(off.size)for(const [tok,s] of Object.entries(sessions)){if(s&&!s.isOwner&&!s.isImpersonating&&off.has(s.brandSlug))delete sessions[tok];}}catch(e){/* sessions not set up yet at startup */}
 }
 // For slow jobs: save only the named fields onto a fresh copy, so signups made while the job was busy are not overwritten.
 function patchOwner(source,fields){const fresh=readOwner();OwnerGuard.patchFields(fresh,source,fields);writeOwner(fresh);}
@@ -550,22 +604,33 @@ function getTicketAsset(slug,msgId){
   return row?row.content:null;
 }
 
-// Upsert helper used inside writeBrandDB transaction
-function _upsertRows(db,table,items){
-  if(!Array.isArray(items))return;
+// Upsert helper used inside writeBrandDB transaction.
+// `loaded` (Map id -> JSON text) is what this copy held when readBrandDB made it. With it, a save only writes the
+// rows this copy changed or added, and only deletes rows this copy had and then removed. A slow job (automations,
+// reminders, NPS, push...) that read the database, waited on the network and then saved used to write its whole old
+// copy back: tickets created meanwhile were DELETED and edits made meanwhile were undone.
+// Without `loaded` (a restore, a brand-new workspace, a hand-built object) the array replaces the table, as before.
+function _upsertRows(db,table,items,loaded){
+  if(!Array.isArray(items))return null;
   const stmt=db.prepare(`INSERT INTO ${table}(id,data) VALUES(?,?)
     ON CONFLICT(id) DO UPDATE SET data=excluded.data`);
-  // Collect new IDs so we can delete removed rows
-  const newIds=new Set();
+  const now=new Map();
   for(const item of items){
+    if(!item||typeof item!=='object')continue;
     const id=item.id||item.email||String(Math.random());
-    newIds.add(id);
-    stmt.run(id,JSON.stringify(item));
+    const json=JSON.stringify(item);
+    now.set(id,json);
+    if(loaded&&loaded.get(id)===json)continue;   // unchanged by this copy: leave whatever is stored now
+    stmt.run(id,json);
   }
-  // Remove rows that are no longer in the array
-  const existing=db.prepare(`SELECT id FROM ${table}`).pluck().all();
   const delStmt=db.prepare(`DELETE FROM ${table} WHERE id=?`);
-  for(const id of existing){if(!newIds.has(id))delStmt.run(id);}
+  if(loaded){
+    for(const id of loaded.keys()){if(!now.has(id))delStmt.run(id);}
+  }else{
+    const existing=db.prepare(`SELECT id FROM ${table}`).pluck().all();
+    for(const id of existing){if(!now.has(id))delStmt.run(id);}
+  }
+  return now;
 }
 
 function readBrandDB(slug){
@@ -583,18 +648,25 @@ function readBrandDB(slug){
   const db=_openDB(slug);
   const result={};
   Object.defineProperty(result,'_slug',{value:slug,enumerable:false});
+  // What this copy held when it was read (not stored, not enumerable): writeBrandDB uses it to save only real changes.
+  const snap={rows:{},kv:{},act:0};
+  Object.defineProperty(result,'_snap',{value:snap,enumerable:false,writable:true});
   // Row-table collections
   for(const[jsKey,table]of Object.entries(ROW_TABLES)){
-    result[jsKey]=db.prepare(`SELECT data FROM ${table}`).all().map(r=>JSON.parse(r.data));
+    const rows=db.prepare(`SELECT id,data FROM ${table}`).all();
+    const m=new Map();result[jsKey]=[];
+    for(const r of rows){try{result[jsKey].push(JSON.parse(r.data));m.set(r.id,r.data);}catch(e){}}
+    snap.rows[jsKey]=m;
   }
   // Activity log (no explicit id column)
   result.activityLog=db.prepare('SELECT data FROM activity_log ORDER BY rowid ASC').all().map(r=>JSON.parse(r.data));
+  snap.act=result.activityLog.length;
   // processedEmailIds (array of strings)
   result.processedEmailIds=db.prepare('SELECT id FROM processed_email_ids').pluck().all();
   // KV blobs
   const kvRows=db.prepare('SELECT key,value FROM kv').all();
   for(const r of kvRows){
-    try{result[r.key]=JSON.parse(r.value);}catch(e){}
+    try{result[r.key]=JSON.parse(r.value);snap.kv[r.key]=r.value;}catch(e){}
   }
   return result;
 }
@@ -602,16 +674,23 @@ function readBrandDB(slug){
 function writeBrandDB(slug,data){
   _assertSlug(slug);
   const db=_openDB(slug);
+  // Only a copy made by readBrandDB for THIS workspace may use its snapshot.
+  const snap=(data&&data._snap&&data._slug===slug)?data._snap:null;
   db.transaction(()=>{
     // Row-table collections
     for(const[jsKey,table]of Object.entries(ROW_TABLES)){
-      if(Array.isArray(data[jsKey]))_upsertRows(db,table,data[jsKey]);
+      if(Array.isArray(data[jsKey])){
+        const now=_upsertRows(db,table,data[jsKey],snap?snap.rows[jsKey]:null);
+        if(snap&&now)snap.rows[jsKey]=now;   // a second save of the same copy compares against what it saved
+      }
     }
     // Activity log — append-only, capped at 2000
     if(Array.isArray(data.activityLog)){
-      // Determine how many are already stored
-      const stored=db.prepare('SELECT COUNT(*) as c FROM activity_log').get().c;
+      // New entries are the ones this copy added since it was read (counting what is stored lost entries
+      // whenever two saves overlapped).
+      const stored=snap?snap.act:db.prepare('SELECT COUNT(*) as c FROM activity_log').get().c;
       const incoming=data.activityLog;
+      if(snap)snap.act=incoming.length;
       // Only insert rows beyond what's stored (append new entries)
       if(incoming.length>stored){
         const newEntries=incoming.slice(stored);
@@ -636,20 +715,31 @@ function writeBrandDB(slug,data){
     }
     // KV blobs
     const upsertKV=db.prepare('INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+    // A value this copy did not change is not written back, so a value saved meanwhile (e.g. by _kvSet) survives.
+    const putKV=(key,val)=>{const json=JSON.stringify(val);if(json===undefined)return;if(snap&&snap.kv[key]===json)return;upsertKV.run(key,json);if(snap)snap.kv[key]=json;};
     for(const key of KV_KEYS){
-      if(data[key]!==undefined)upsertKV.run(key,JSON.stringify(data[key]));
+      if(data[key]!==undefined)putKV(key,data[key]);
     }
     // Any extra top-level keys not explicitly mapped → also store in kv
     const knownKeys=new Set([...Object.keys(ROW_TABLES),'activityLog','processedEmailIds',...KV_KEYS]);
     for(const[key,val]of Object.entries(data)){
       if(!knownKeys.has(key)&&val!==undefined){
-        try{upsertKV.run(key,JSON.stringify(val));}catch(e){}
+        try{putKV(key,val);}catch(e){}
       }
     }
   })();
 }
 function generateId(p){return p+'-'+uuidv4().substring(0,8).toUpperCase();}
-function generateIssueId(slug){const db=readBrandDB(slug);return 'ISS-'+String((db.issues||[]).length+1).padStart(4,'0');}
+// Issue numbers never repeat: the next number is above both the highest ISS-n that exists and a stored counter, so a
+// deleted or retention-removed issue cannot cause a new issue to reuse (and overwrite) an existing number.
+// (It used to be "count + 1".) Each call takes a new number, so two calls before a save still differ.
+function generateIssueId(slug){
+  const db=readBrandDB(slug);let max=0;
+  for(const i of(db.issues||[])){const m=/^ISS-(\d+)$/.exec(String(i&&i.id||''));if(m)max=Math.max(max,parseInt(m[1],10));}
+  const seq=Math.max(max,parseInt(_kvGet(slug,'issueSeq'),10)||0)+1;
+  _kvSet(slug,'issueSeq',seq);
+  return 'ISS-'+String(seq).padStart(4,'0');
+}
 function logActivity(db,issueId,action,user){db.activityLog=db.activityLog||[];db.activityLog.push({issueId,action,user,timestamp:nowIST()});}
 function defaultBrandDB(brandName,email,name,pass){
   const now=nowIST();
@@ -807,7 +897,8 @@ function testEmailHTML(){
 
 // SESSION
 const sessions={};
-function getSessionUser(req){const t=req.headers['x-session-token'];return t?(sessions[t]||null):null;}
+// getSessionUser is defined once, near the top (it checks expiresAt). A second copy here used to replace it,
+// so sessions never expired.
 
 // AUTH
 app.post('/api/login',(req,res)=>{
@@ -816,7 +907,9 @@ app.post('/api/login',(req,res)=>{
 
   // Rate limit check
   const clientIp=req.ip||'unknown';
-  if(isRateLimited(clientIp))return res.json({success:false,error:'Too many login attempts. Please wait 15 minutes and try again.',rateLimited:true});
+  const _ipKey='login-ip:'+clientIp,_emKey='login-email:'+String(email).trim().toLowerCase();
+  if(_rlBlocked(_ipKey,20)||_rlBlocked(_emKey,5))return res.json({success:false,error:'Too many login attempts. Please wait 15 minutes and try again.',rateLimited:true});
+  const _failed=()=>{_rlFail(_ipKey);_rlFail(_emKey);};
 
   const ttl=rememberMe?SESSION_30D:SESSION_8H;
   const owner=readOwner();
@@ -828,8 +921,8 @@ app.post('/api/login',(req,res)=>{
 
   // Owner login
   if(email===owner.email){
-    if(!checkPwd(password,owner.passwordHash))return res.json({success:false,error:'Invalid password.'});
-    clearRateLimit(clientIp);
+    if(!checkPwd(password,owner.passwordHash)){_failed();return res.json({success:false,error:'Invalid password.'});}
+    clearRateLimit(_emKey);
     const token=uuidv4();
     sessions[token]={isOwner:true,email:owner.email,name:owner.name,expiresAt:Date.now()+SESSION_30D};
     return res.json({success:true,token,isOwner:true,user:{email:owner.email,name:owner.name}});
@@ -842,9 +935,15 @@ app.post('/api/login',(req,res)=>{
     let db;try{db=readBrandDB(brand.slug);}catch(e){continue;}
     const user=(db.users||[]).find(u=>String(u.email||'').trim().toLowerCase()===String(email).trim().toLowerCase()&&(u.active===true||u.active==='true'));
     if(!user)continue;
-    if(!checkPwd(password,user.passwordHash))return res.json({success:false,error:'Invalid password.'});
+    if(!checkPwd(password,user.passwordHash)){_failed();return res.json({success:false,error:'Invalid password.'});}
+    // Two-factor sign-in: password alone is not enough once it is switched on.
+    if(user.twoFAEnabled&&user.twoFASecret){
+      const otp=req.body.otp;
+      if(!otp)return res.json({success:false,needs2FA:true,error:'Enter the 6-digit code from your authenticator app.'});
+      if(!_totpOk(user.twoFASecret,otp)){_failed();return res.json({success:false,needs2FA:true,error:'That code is not right. Try the newest code from your app.'});}
+    }
 
-    clearRateLimit(clientIp);
+    clearRateLimit(_emKey);
 
     // Auto-migrate plain-text password to bcrypt on first successful login
     if(!user.passwordHash.startsWith('$2')){
@@ -860,11 +959,12 @@ app.post('/api/login',(req,res)=>{
       brand.tier='Free';
     }
     const token=uuidv4(),bdf=db.featureFlags||{};
-    sessions[token]={isOwner:false,brandSlug:brand.slug,brandName:brand.name,brandAccentColor:brand.accentColor||'#10B981',brandTheme:brand.theme||'midnight',brandLogoUrl:brand.logoUrl||'',brandTier:brand.tier||'Free',trialEnds:brand.trialEnds||null,resolvedFeatureFlags:resolveFeatureFlags(brand,bdf),isMajorAdmin:user.role==='Admin',firstLogin:user.firstLogin===true,mustChangePassword:user.mustChangePassword===true,id:user.id,email:user.email,name:user.name,team:user.team,role:user.role,skill:user.skill,slackId:user.slackId,maxTickets:user.maxTickets,active:user.active,expiresAt:Date.now()+ttl};
+    sessions[token]={isOwner:false,brandSlug:brand.slug,brandName:brand.name,brandAccentColor:brand.accentColor||'#10B981',brandTheme:brand.theme||'midnight',brandLogoUrl:brand.logoUrl||'',brandTier:brand.tier||'Free',trialEnds:brand.trialEnds||null,resolvedFeatureFlags:resolveFeatureFlags(brand,bdf),isMajorAdmin:user.role==='Admin',firstLogin:user.firstLogin===true,mustChangePassword:user.mustChangePassword===true,id:user.id,email:user.email,name:user.name,team:user.team,role:user.role,skill:user.skill,slackId:user.slackId,maxTickets:user.maxTickets,active:user.active,expiresAt:Date.now()+ttl,ttl};
     const od=readOwner();const bi=od.brands.findIndex(b=>b.slug===brand.slug);
     if(bi>=0){od.brands[bi].lastActive=nowIST();writeOwner(od);}
     return res.json({success:true,token,isOwner:false,user:sessions[token]});
   }
+  _rlFail(_ipKey);
   return res.json({success:false,error:'Account not found. Check your email or contact your administrator.'});
 });
 
@@ -999,9 +1099,12 @@ app.get('/status',(req,res)=>{
   <div class="card" id="card"><p style="color:#6b7280">Loading status...</p></div>
   <script>
   const brand=new URLSearchParams(location.search).get('brand')||'konnect';
-  fetch('/api/status?brand='+brand).then(r=>r.json()).then(d=>{
+  // The workspace name comes from signup, so everything is escaped before it goes into the page.
+  const E=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  const C=c=>/^#[0-9a-fA-F]{3,8}$/.test(c||'')?c:'#9ca3af';
+  fetch('/api/status?brand='+encodeURIComponent(brand)).then(r=>r.json()).then(d=>{
     if(!d.success){document.getElementById('card').innerHTML='<p style="color:#dc2626">Status unavailable</p>';return;}
-    document.getElementById('card').innerHTML='<div class="brand">'+d.brand+'</div><div class="status-label"><span class="dot" style="background:'+d.color+'"></span>'+d.label+'</div><div class="grid"><div class="stat"><div class="stat-val">'+d.stats.open+'</div><div class="stat-label">Open Issues</div></div><div class="stat"><div class="stat-val" style="color:'+( d.stats.critical>0?'#dc2626':'#16a34a')+'">'+d.stats.critical+'</div><div class="stat-label">Critical</div></div><div class="stat"><div class="stat-val" style="color:#16a34a">'+d.stats.resolvedToday+'</div><div class="stat-label">Resolved Today</div></div></div><p class="ts">Updated: '+new Date(d.updatedAt).toLocaleString()+'</p>';
+    document.getElementById('card').innerHTML='<div class="brand">'+E(d.brand)+'</div><div class="status-label"><span class="dot" style="background:'+C(d.color)+'"></span>'+E(d.label)+'</div><div class="grid"><div class="stat"><div class="stat-val">'+E(d.stats.open)+'</div><div class="stat-label">Open Issues</div></div><div class="stat"><div class="stat-val" style="color:'+( d.stats.critical>0?'#dc2626':'#16a34a')+'">'+E(d.stats.critical)+'</div><div class="stat-label">Critical</div></div><div class="stat"><div class="stat-val" style="color:#16a34a">'+E(d.stats.resolvedToday)+'</div><div class="stat-label">Resolved Today</div></div></div><p class="ts">Updated: '+E(new Date(d.updatedAt).toLocaleString())+'</p>';
   });
   </script></body></html>`);
 });
@@ -1880,7 +1983,7 @@ app.post('/api/owner/impersonate/:slug',ownerOnly,(req,res)=>{
   if(!brand)return res.json({success:false,error:'Not found.'});if(brand.status!=='active')return res.json({success:false,error:'Not active.'});
   let bdf={};try{bdf=readBrandDB(brand.slug).featureFlags||{};}catch(e){}
   const token=uuidv4();
-  sessions[token]={isOwner:false,isImpersonating:true,impersonatedBy:req.owner.email,brandSlug:brand.slug,brandName:brand.name,brandAccentColor:brand.accentColor||'#10B981',brandTheme:brand.theme||'midnight',brandLogoUrl:brand.logoUrl||'',brandTier:brand.tier||'Free',resolvedFeatureFlags:resolveFeatureFlags(brand,bdf),isMajorAdmin:true,id:'GHOST',email:req.owner.email,name:'👁 '+req.owner.name+' (Owner)',team:'Owner',role:'Admin',active:true};
+  sessions[token]={isOwner:false,isImpersonating:true,impersonatedBy:req.owner.email,brandSlug:brand.slug,brandName:brand.name,brandAccentColor:brand.accentColor||'#10B981',brandTheme:brand.theme||'midnight',brandLogoUrl:brand.logoUrl||'',brandTier:brand.tier||'Free',resolvedFeatureFlags:resolveFeatureFlags(brand,bdf),isMajorAdmin:true,id:'GHOST',email:req.owner.email,name:'👁 '+req.owner.name+' (Owner)',team:'Owner',role:'Admin',active:true,expiresAt:Date.now()+4*3600000,ttl:4*3600000};
   const od=readOwner();ownerAuditLog(od,'brand_impersonated',{brandSlug:brand.slug,brandName:brand.name},req.owner.email);writeOwner(od);
   res.json({success:true,token,brand,user:sessions[token]});
 });
@@ -1934,7 +2037,7 @@ app.post('/api/owner/plan-requests/:id/decline',ownerOnly,(req,res)=>{
   sendEmail(reqRec.requestedBy,`Plan upgrade request declined`,`<p>Your request to upgrade <strong>${reqRec.brandName}</strong> to the <strong>${reqRec.toTier}</strong> plan was declined.${reqRec.declineReason?' Reason: '+reqRec.declineReason:''}</p>`,`Upgrade declined: ${reqRec.brandName}`).catch(()=>{});
   res.json({success:true});
 });
-app.post('/api/test-email',async(req,res)=>{const su=getSessionUser(req);if(!su)return res.json({success:false,error:'Not logged in'});const to=req.body.to||su.email;try{await sendEmail(to,'✅ TechTrack Email Test',testEmailHTML(),`Email test OK → ${to}`);res.json({success:true,message:`Sent to ${to}`});}catch(e){res.json({success:false,error:e.message});}});
+app.post('/api/test-email',async(req,res)=>{const su=getSessionUser(req);if(!su)return res.json({success:false,error:'Not logged in'});if(!su.isOwner&&su.role!=='Admin')return res.json({success:false,error:'Admin only'});const to=req.body.to||su.email;try{await sendEmail(to,'✅ TechTrack Email Test',testEmailHTML(),`Email test OK → ${to}`);res.json({success:true,message:`Sent to ${to}`});}catch(e){res.json({success:false,error:e.message});}});
 
 // BRAND API DISPATCHER
 const UPLOAD_EXT=new Set(['jpg','jpeg','png','gif','webp','heic','heif','pdf','txt','csv','doc','docx','xls','xlsx','ppt','pptx','mp3','m4a','aac','ogg','wav','webm','mp4','mov','zip']);
@@ -2054,8 +2157,9 @@ app.post('/api/call',async(req,res)=>{
       if(su.role!=='Admin'&&su.id!==uid)return{success:false,error:'Not authorized'};
       const db=rDB();const idx=(db.users||[]).findIndex(u=>u.id===uid);
       if(idx===-1)return{success:false,error:'Not found'};
-      // If changing own password, verify current password
-      if(su.id===uid&&su.role!=='Admin'&&currentPwd){
+      // Changing your own password needs the current one, except on the forced first-login change.
+      if(su.id===uid&&!su.mustChangePassword&&!su.firstLogin){
+        if(!currentPwd)return{success:false,error:'Enter your current password to set a new one.'};
         if(!checkPwd(currentPwd,db.users[idx].passwordHash))return{success:false,error:'Current password is incorrect.'};
       }
       db.users[idx].passwordHash=hashPwd(np);
@@ -2064,7 +2168,10 @@ app.post('/api/call',async(req,res)=>{
       // Update session
       const t=req.headers['x-session-token'];
       if(t&&sessions[t]){sessions[t].mustChangePassword=false;sessions[t].firstLogin=false;}
-      wDB(db);_socialAudit(slug,su.email,'password_changed',{target:db.users[idx].email,targetId:uid,detail:su.id===uid?'Changed own password':'Admin set a new password for '+db.users[idx].email});return{success:true};
+      wDB(db);
+      // Every other signed-in session of this person ends (a stolen session cannot outlive a password change).
+      {const keep=req.headers['x-session-token'];const em=String(db.users[idx].email||'').toLowerCase();for(const [tok,s] of Object.entries(sessions)){if(tok!==keep&&s&&!s.isOwner&&s.brandSlug===slug&&String(s.email||'').toLowerCase()===em)delete sessions[tok];}}
+      _socialAudit(slug,su.email,'password_changed',{target:db.users[idx].email,targetId:uid,detail:su.id===uid?'Changed own password':'Admin set a new password for '+db.users[idx].email});return{success:true};
     },
     // Force password change for a user (admin sets flag)
     forcePasswordChange:async(uid)=>{
@@ -2209,13 +2316,8 @@ app.post('/api/call',async(req,res)=>{
         const createdAt=new Date(db.tickets[idx].createdDate||db.tickets[idx].lastActivity);
         db.tickets[idx].firstResponseMinutes=Math.round((new Date(now)-createdAt)/60000);
       }
-      // Resume SLA if paused (customer replied = agent's turn)
-      if(!isNote&&db.tickets[idx].slaPaused&&su.email!==db.tickets[idx].from){
-        const pausedMs=db.tickets[idx].slaPausedMs||0;
-        const extraMs=db.tickets[idx].slaPausedAt?Date.now()-new Date(db.tickets[idx].slaPausedAt).getTime():0;
-        db.tickets[idx].slaExtraMs=(pausedMs+extraMs);
-        db.tickets[idx].slaPaused=false;db.tickets[idx].slaPausedAt=null;
-      }
+      // An agent's reply does NOT end an SLA pause: after our reply it is the customer's turn. The pause ends when
+      // the customer writes back (_customerRepliedReopen) or an Admin resumes it. (This used to be the wrong way round.)
       // Add timeline event
       db.tickets[idx].timeline=db.tickets[idx].timeline||[];
       db.tickets[idx].timeline.push({event:isNote?'note_added':'reply_sent',by:su.email,byName:su.name||su.email,at:now,detail:replyText.substring(0,120)});
@@ -2266,9 +2368,12 @@ app.post('/api/call',async(req,res)=>{
 
   const sH={
     getCurrentUser:()=>{const o=readOwner();const b=(o.brands||[]).find(b=>b.slug===slug);const freshName=b?b.name:su.brandName;if(su&&freshName!==su.brandName)su.brandName=freshName;return{success:true,user:{...su,brandName:freshName}};},
-    getUsers:ao=>{const db=rDB();let u=db.users||[];if(ao)u=u.filter(u=>u.active);return{success:true,users:u.map(u=>({...u,passwordHash:undefined}))};},
-    getDevelopers:()=>{const db=rDB();return{success:true,developers:(db.users||[]).filter(u=>u.role==='Developer'&&u.active).map(u=>({...u,passwordHash:undefined}))};},
-    updateUser:(uid,ud)=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};const db=rDB();const idx=(db.users||[]).findIndex(u=>u.id===uid);if(idx===-1)return{success:false,error:'Not found'};const before={role:db.users[idx].role,active:db.users[idx].active};['name','team','role','skill','slackId','maxTickets','active'].forEach(f=>{if(ud[f]!==undefined)db.users[idx][f]=ud[f];});wDB(db);const ch=[];if(ud.role!==undefined&&ud.role!==before.role)ch.push('role '+before.role+' -> '+ud.role);if(ud.active!==undefined&&String(ud.active)!==String(before.active))ch.push(String(ud.active)==='true'?'turned on':'turned off');if(ch.length)_socialAudit(slug,su.email,'user_updated',{target:db.users[idx].email,targetId:uid,detail:'Changed '+db.users[idx].email+': '+ch.join(', ')});return{success:true};},
+    getUsers:ao=>{const db=rDB();let u=db.users||[];if(ao)u=u.filter(u=>u.active);return{success:true,users:u.map(_publicUser)};},
+    getDevelopers:()=>{const db=rDB();return{success:true,developers:(db.users||[]).filter(u=>u.role==='Developer'&&u.active).map(_publicUser)};},
+    updateUser:(uid,ud)=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};const db=rDB();const idx=(db.users||[]).findIndex(u=>u.id===uid);if(idx===-1)return{success:false,error:'Not found'};const before={role:db.users[idx].role,active:db.users[idx].active};['name','team','role','skill','slackId','maxTickets','active'].forEach(f=>{if(ud[f]!==undefined)db.users[idx][f]=ud[f];});wDB(db);
+      // A new role or a switched-off account takes effect now: that person's sessions end and they sign in again.
+      if((ud.role!==undefined&&ud.role!==before.role)||(ud.active!==undefined&&String(ud.active)!==String(before.active)))_forgetSessions(slug,db.users[idx].email);
+      const ch=[];if(ud.role!==undefined&&ud.role!==before.role)ch.push('role '+before.role+' -> '+ud.role);if(ud.active!==undefined&&String(ud.active)!==String(before.active))ch.push(String(ud.active)==='true'?'turned on':'turned off');if(ch.length)_socialAudit(slug,su.email,'user_updated',{target:db.users[idx].email,targetId:uid,detail:'Changed '+db.users[idx].email+': '+ch.join(', ')});return{success:true};},
     getUserActivity:uid=>{const db=rDB();const user=(db.users||[]).find(u=>u.id===uid);if(!user)return{success:false,error:'Not found'};const logs=(db.activityLog||[]).filter(l=>l.user===user.email);return{success:true,logs:logs.slice(-50).reverse(),totalActions:logs.length,issuesRaised:(db.issues||[]).filter(i=>i.raisedBy===user.email).length,issuesResolved:(db.issues||[]).filter(i=>['Resolved','Release Required'].includes(i.status)&&i.assignedTo===user.email).length};},
     checkDuplicates:title=>{const db=rDB(),ws=(title||'').toLowerCase().split(' ').filter(w=>w.length>3);return{success:true,duplicates:(db.issues||[]).filter(issue=>{if(['Resolved','Release Required'].includes(issue.status))return false;const iw=issue.title.toLowerCase().split(' ').filter(w=>w.length>3);return ws.filter(w=>iw.includes(w)).length>=Math.min(3,ws.length*0.5);}).slice(0,5)};},
     addComment:(issueId,ct)=>{
@@ -2344,11 +2449,11 @@ app.post('/api/call',async(req,res)=>{
     },
     getDevPerformance:()=>{const db=rDB(),dm={};(db.issues||[]).forEach(issue=>{if(!issue.assignedTo)return;if(!dm[issue.assignedTo])dm[issue.assignedTo]={email:issue.assignedTo,resolved:0,totalResolutionHours:0,reopened:0};if(['Resolved','Release Required'].includes(issue.status)&&issue.resolvedDate&&issue.createdDate){dm[issue.assignedTo].resolved++;dm[issue.assignedTo].totalResolutionHours+=(new Date(issue.resolvedDate)-new Date(issue.createdDate))/3600000;}if(issue.status==='Reopened')dm[issue.assignedTo].reopened++;});return{success:true,performance:Object.values(dm).map(d=>({...d,avgResolutionHours:d.resolved>0?Math.round(d.totalResolutionHours/d.resolved):0}))};},
     getModules:()=>{const db=rDB(),s=(db.settings||{}).MODULES;return{success:true,modules:s?s.split(',').map(m=>m.trim()):['API','Dashboard','Reports','Authentication','Database','UI','Integration','Backend','Frontend','DevOps']};},
-    updateModules:ma=>{const db=rDB();db.settings=db.settings||{};db.settings.MODULES=ma.join(',');wDB(db);return{success:true};},
-    getSettings:()=>{const db=rDB();return{success:true,settings:db.settings||{}};},
-    updateSetting:(k,v)=>{const db=rDB();db.settings=db.settings||{};db.settings[k]=v;wDB(db);if(k==='APP_NAME'&&v){const o=readOwner();const bi=(o.brands||[]).findIndex(b=>b.slug===slug);if(bi>=0){o.brands[bi].name=v;writeOwner(o);}const t=req.headers['x-session-token'];if(t&&sessions[t])sessions[t].brandName=v;}return{success:true};},
+    updateModules:ma=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};if(!Array.isArray(ma))return{success:false,error:'Modules must be a list.'};const db=rDB();db.settings=db.settings||{};db.settings.MODULES=ma.join(',');wDB(db);return{success:true};},
+    getSettings:()=>{const db=rDB();return{success:true,..._settingsFor(db.settings,su.role)};},
+    updateSetting:(k,v)=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};if(typeof k!=='string'||!/^[A-Z0-9_]{1,64}$/.test(k))return{success:false,error:'Invalid setting name.'};if(v!=null&&typeof v!=='string')v=String(v);if(k==='APP_NAME'&&v){v=v.replace(/[<>"'`]/g,'').trim().slice(0,80);}const db=rDB();db.settings=db.settings||{};db.settings[k]=v;wDB(db);if(k==='APP_NAME'&&v){const o=readOwner();const bi=(o.brands||[]).findIndex(b=>b.slug===slug);if(bi>=0){o.brands[bi].name=v;writeOwner(o);}const t=req.headers['x-session-token'];if(t&&sessions[t])sessions[t].brandName=v;}return{success:true};},
     getSLAConfig:()=>{const db=rDB();return{success:true,config:db.slaConfig||{Critical:4,High:8,Medium:24,Low:72}};},
-    updateSLAConfig:(p,h)=>{const db=rDB();db.slaConfig=db.slaConfig||{};db.slaConfig[p]=h;wDB(db);return{success:true};},
+    updateSLAConfig:(p,h)=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};if(!['Critical','High','Medium','Low'].includes(p))return{success:false,error:'Unknown priority.'};h=Number(h);if(!(h>0&&h<=8760))return{success:false,error:'Hours must be between 1 and 8760.'};const db=rDB();db.slaConfig=db.slaConfig||{};db.slaConfig[p]=h;wDB(db);return{success:true};},
     getKanbanData:()=>{const db=rDB(),now=new Date(),cols=['Open','Acknowledged','WIP','Testing','Blocked','Need Info'],board={};cols.forEach(s=>{board[s]=[];});(db.issues||[]).filter(i=>cols.includes(i.status)).forEach(i=>{const d=getIssueSLAInfo(i).deadline;board[i.status].push({...i,slaBreached:now>d});});return{success:true,board,columns:cols};},
     getSprints:()=>{const db=rDB();return{success:true,sprints:db.sprints||[]};},
     createSprint:data=>{const db=rDB(),s={id:generateId('SPR'),...data,createdDate:nowIST()};db.sprints=db.sprints||[];db.sprints.push(s);wDB(db);return{success:true,sprintId:s.id};},
@@ -2429,7 +2534,7 @@ app.post('/api/call',async(req,res)=>{
       }catch(e){return{success:false,error:e.message};}
     },
     getAIQueryHistory:lim=>{const db=rDB(),l=(db.aiHistory||[]).slice(0,lim||50);return{success:true,history:l,queries:l};},
-    setGeminiApiKey:k=>{const db=rDB();db.settings=db.settings||{};db.settings.GEMINI_API_KEY=k;wDB(db);return{success:true};},
+    setGeminiApiKey:k=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};const db=rDB();db.settings=db.settings||{};db.settings.GEMINI_API_KEY=k;wDB(db);return{success:true};},
     getGeminiStatus:()=>{const db=rDB();return{success:true,configured:!!((db.settings||{}).GEMINI_API_KEY||process.env.GEMINI_API_KEY||'')};},
     getIssueTags:ii=>{const db=rDB();return{success:true,tags:(db.tags||[]).filter(t=>t.issueId===ii)};},
     addIssueTag:(ii,label,color)=>{const db=rDB();db.tags=db.tags||[];db.tags.push({id:generateId('TAG'),issueId:ii,label,color});wDB(db);return{success:true};},
@@ -2513,7 +2618,7 @@ app.post('/api/call',async(req,res)=>{
     },
     getModuleHealthScores:()=>{const db=rDB(),mc={},mcc={};(db.issues||[]).filter(i=>!['Resolved','Release Required'].includes(i.status)).forEach(i=>{if(i.module){mc[i.module]=(mc[i.module]||0)+1;if(i.priority==='Critical')mcc[i.module]=(mcc[i.module]||0)+1;}});return{success:true,scores:Object.keys(mc).map(m=>({module:m,open:mc[m],critical:mcc[m]||0,health:Math.max(0,100-mc[m]*5-(mcc[m]||0)*20)}))};},
     getSLAComplianceReport:(fd,td)=>{const db=rDB(),from=new Date(fd),to=new Date(td),now=new Date(),issues=(db.issues||[]).filter(i=>new Date(i.createdDate)>=from&&new Date(i.createdDate)<=to),breached=issues.filter(i=>{const d=getIssueSLAInfo(i).deadline;return now>d&&!['Resolved','Release Required'].includes(i.status);}).length;return{success:true,total:issues.length,breached,compliant:issues.length-breached};},
-    getPlatformStats:()=>{const db=rDB(),now=new Date(),issues=db.issues||[],owner=readOwner(),brand=(owner.brands||[]).find(b=>b.slug===slug)||{};return{success:true,users:{total:(db.users||[]).length,active:(db.users||[]).filter(u=>u.active).length,byRole:(db.users||[]).reduce((a,u)=>{a[u.role]=(a[u.role]||0)+1;return a;},{})},issues:{total:issues.length,open:issues.filter(i=>!['Resolved','Release Required','Closed'].includes(i.status)).length,resolved:issues.filter(i=>['Resolved','Release Required'].includes(i.status)).length,slaBreached:issues.filter(i=>{const d=getIssueSLAInfo(i).deadline;return now>d&&!['Resolved','Release Required'].includes(i.status);}).length},data:{comments:(db.comments||[]).length,activityLogs:(db.activityLog||[]).length,sprints:(db.sprints||[]).length,customFields:(db.customFields||[]).length,dbSizeKB:Math.round(fs.statSync(path.join(BRANDS_DIR,slug,'db.sqlite')).size/1024)},settings:db.settings||{},featureFlags:db.featureFlags||{},brand:{name:brand.name,tier:brand.tier,limits:brand.limits,accentColor:brand.accentColor,theme:brand.theme,logoUrl:brand.logoUrl}};},
+    getPlatformStats:()=>{const db=rDB(),now=new Date(),issues=db.issues||[],owner=readOwner(),brand=(owner.brands||[]).find(b=>b.slug===slug)||{};return{success:true,users:{total:(db.users||[]).length,active:(db.users||[]).filter(u=>u.active).length,byRole:(db.users||[]).reduce((a,u)=>{a[u.role]=(a[u.role]||0)+1;return a;},{})},issues:{total:issues.length,open:issues.filter(i=>!['Resolved','Release Required','Closed'].includes(i.status)).length,resolved:issues.filter(i=>['Resolved','Release Required'].includes(i.status)).length,slaBreached:issues.filter(i=>{const d=getIssueSLAInfo(i).deadline;return now>d&&!['Resolved','Release Required'].includes(i.status);}).length},data:{comments:(db.comments||[]).length,activityLogs:(db.activityLog||[]).length,sprints:(db.sprints||[]).length,customFields:(db.customFields||[]).length,dbSizeKB:Math.round(fs.statSync(path.join(BRANDS_DIR,slug,'db.sqlite')).size/1024)},settings:_settingsFor(db.settings,su.role).settings,featureFlags:db.featureFlags||{},brand:{name:brand.name,tier:brand.tier,limits:brand.limits,accentColor:brand.accentColor,theme:brand.theme,logoUrl:brand.logoUrl}};},
     exportAllData:()=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};return{success:true,data:rDB(),exportedAt:nowIST()};},
     exportIssuesCSV:()=>{const db=rDB(),h=['IssueID','Title','Priority','Status','Module','RaisedBy','AssignedTo','CreatedDate','ResolvedDate','SLAHours'];return{success:true,csv:[h.join(','),...(db.issues||[]).map(i=>h.map(hh=>`"${(i[hh.charAt(0).toLowerCase()+hh.slice(1)]||'').toString().replace(/"/g,'""')}"`).join(','))].join('\n')};},
     uploadFile:(fn,mt,b64)=>{const dir=path.join(__dirname,'public','uploads');if(!fs.existsSync(dir))fs.mkdirSync(dir,{recursive:true});const ext=String(fn||'').split('.').pop().toLowerCase().replace(/[^a-z0-9]/g,'');if(!UPLOAD_EXT.has(ext))return{success:false,error:'This kind of file cannot be uploaded. Photos, PDFs, Office files, text and audio are fine.'};if(typeof b64!=='string'||b64.length*0.75>12*1024*1024)return{success:false,error:'That file is too big (12 MB at most).'};const sn=generateId('FILE')+'.'+ext;fs.writeFileSync(path.join(dir,sn),Buffer.from(b64,'base64'));return{success:true,url:'/uploads/'+sn,fileId:sn};},
@@ -2526,7 +2631,7 @@ app.post('/api/call',async(req,res)=>{
     getTeams:()=>{const db=rDB();return{success:true,teams:db.teams||[]};},
     saveTeam:t=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};const db=rDB();db.teams=db.teams||[];const idx=db.teams.findIndex(x=>x.id===t.id);if(idx>=0)db.teams[idx]=t;else db.teams.push({...t,id:generateId('TM'),createdAt:nowIST()});wDB(db);return{success:true};},
     deleteTeam:id=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};const db=rDB();db.teams=(db.teams||[]).filter(t=>t.id!==id);wDB(db);return{success:true};},
-    assignUserToTeam:(uid,tid)=>{const db=rDB();const idx=(db.users||[]).findIndex(u=>u.id===uid);if(idx<0)return{success:false,error:'Not found'};db.users[idx].teamId=tid;wDB(db);return{success:true};},
+    assignUserToTeam:(uid,tid)=>{if(!['Admin','Manager'].includes(su.role))return{success:false,error:'Only an Admin or Manager can change teams.'};const db=rDB();const idx=(db.users||[]).findIndex(u=>u.id===uid);if(idx<0)return{success:false,error:'Not found'};db.users[idx].teamId=tid;wDB(db);return{success:true};},
     getWorkingHours:()=>{const db=rDB();return{success:true,workingHours:db.workingHours||{startHour:9,endHour:18,timezone:'UTC',workDays:[1,2,3,4,5]}};},
     saveWorkingHours:wh=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};const db=rDB();db.workingHours=wh;wDB(db);return{success:true};},
     getModuleSLARules:()=>{const db=rDB();return{success:true,rules:db.moduleSLARules||[]};},
@@ -5223,10 +5328,7 @@ app.post('/api/call',async(req,res)=>{
       const db=rDB();const idx=(db.tickets||[]).findIndex(t=>t.id===ticketId);
       if(idx===-1)return{success:false,error:'Not found'};
       if(!db.tickets[idx].slaPaused)return{success:true,message:'Not paused'};
-      const pausedMs=db.tickets[idx].slaPausedMs||0;
-      const extraMs=db.tickets[idx].slaPausedAt?Date.now()-new Date(db.tickets[idx].slaPausedAt).getTime():0;
-      db.tickets[idx].slaExtraMs=(pausedMs+extraMs);
-      db.tickets[idx].slaPaused=false;db.tickets[idx].slaPausedAt=null;
+      const extraMs=_resumeSla(db.tickets[idx]);
       db.tickets[idx].timeline=db.tickets[idx].timeline||[];
       db.tickets[idx].timeline.push({event:'sla_resumed',by:su.email,byName:su.name||su.email,at:nowIST(),detail:`SLA extended by ${Math.round(extraMs/60000)}m`});
       wDB(db);return{success:true};
@@ -6317,43 +6419,29 @@ app.post('/api/call',async(req,res)=>{
     setup2FA:()=>{
       const db=rDB();const idx=(db.users||[]).findIndex(u=>u.email===su.email);
       if(idx===-1)return{success:false,error:'Not found'};
-      // Generate a TOTP secret (simplified — in production use speakeasy)
-      const secret=require('crypto').randomBytes(20).toString('base64').replace(/[^A-Z2-7]/gi,'').substring(0,32).toUpperCase();
-      db.users[idx].twoFASecret=secret;db.users[idx].twoFAPending=true;
+      if(db.users[idx].twoFAEnabled)return{success:false,error:'Two-factor sign-in is already on. Turn it off first to set it up again.'};
+      // A real base32 secret (20 random bytes). Kept as "pending" until a code proves the app has it.
+      // The secret is not sent to any outside QR service: the person types the key or taps the otpauth link on the phone.
+      const secret=_b32encode(require('crypto').randomBytes(20));
+      db.users[idx].twoFAPendingSecret=secret;db.users[idx].twoFAPending=true;
       wDB(db);
-      const otpauthUrl=`otpauth://totp/Resolvo:${su.email}?secret=${secret}&issuer=Resolvo`;
-      return{success:true,secret,otpauthUrl,qrUrl:`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(otpauthUrl)}`};
+      const otpauthUrl=`otpauth://totp/Resolvo:${encodeURIComponent(su.email)}?secret=${secret}&issuer=Resolvo`;
+      return{success:true,secret,otpauthUrl};
     },
     verify2FA:(token)=>{
-      const db=rDB();const user=(db.users||[]).find(u=>u.email===su.email);
-      if(!user||!user.twoFASecret)return{success:false,error:'2FA not set up'};
-      // Simple TOTP verification (30-second window, base32 secret)
-      try{
-        const time=Math.floor(Date.now()/30000);
-        const crypto=require('crypto');
-        const verify=(t)=>{
-          const msg=Buffer.alloc(8);msg.writeBigInt64BE(BigInt(t),0);
-          const key=Buffer.from(user.twoFASecret,'base32');
-          const hmac=crypto.createHmac('sha1',key).update(msg).digest();
-          const offset=hmac[hmac.length-1]&0xf;
-          const code=((hmac[offset]&0x7f)<<24|(hmac[offset+1]&0xff)<<16|(hmac[offset+2]&0xff)<<8|(hmac[offset+3]&0xff))%1000000;
-          return code===parseInt(token);
-        };
-        const valid=verify(time)||verify(time-1)||verify(time+1);
-        if(valid){
-          const idx=(db.users||[]).findIndex(u=>u.email===su.email);
-          db.users[idx].twoFAEnabled=true;db.users[idx].twoFAPending=false;wDB(db);
-          return{success:true,enabled:true};
-        }
-        return{success:false,error:'Invalid token. Please try again.'};
-      }catch(e){return{success:false,error:'Verification failed: '+e.message};}
+      const db=rDB();const idx=(db.users||[]).findIndex(u=>u.email===su.email);const user=db.users&&db.users[idx];
+      const secret=user&&(user.twoFAPendingSecret||user.twoFASecret);
+      if(!secret)return{success:false,error:'2FA not set up'};
+      if(!_totpOk(secret,token))return{success:false,error:'That code is not right. Check the time on your phone and try the newest code.'};
+      user.twoFASecret=secret;delete user.twoFAPendingSecret;user.twoFAEnabled=true;user.twoFAPending=false;wDB(db);
+      return{success:true,enabled:true};
     },
     disable2FA:(password)=>{
       const db=rDB();const idx=(db.users||[]).findIndex(u=>u.email===su.email);
       if(idx===-1)return{success:false,error:'Not found'};
       const user=db.users[idx];
       if(!checkPwd(password,user.passwordHash))return{success:false,error:'Incorrect password'};
-      db.users[idx].twoFAEnabled=false;db.users[idx].twoFASecret=null;
+      db.users[idx].twoFAEnabled=false;db.users[idx].twoFASecret=null;delete db.users[idx].twoFAPendingSecret;
       wDB(db);return{success:true};
     },
     get2FAStatus:()=>{
@@ -6681,7 +6769,9 @@ app.get('/api/export/:type',(req,res)=>{
     res.send('﻿'+csv); // BOM for Excel UTF-8 compatibility
   }catch(e){console.error('[Export]',e);res.status(500).send('Export error: '+e.message);}
 });
-app.post('/api/restore',(req,res)=>{const su=getSessionUser(req);if(!su||su.role!=='Admin')return res.status(403).json({error:'Admin only'});try{writeBrandDB(su.brandSlug,req.body);res.json({success:true});}catch(e){res.json({success:false,error:e.message});}});
+// A restore brings back the workspace's own data. Plan features are not data: featureFlags in a backup file are ignored
+// (they override the plan, so a Free workspace could otherwise unlock paid features by "restoring" a crafted file).
+app.post('/api/restore',(req,res)=>{const su=getSessionUser(req);if(!su||su.role!=='Admin')return res.status(403).json({error:'Admin only'});if(!req.body||typeof req.body!=='object'||Array.isArray(req.body))return res.json({success:false,error:'That is not a backup file.'});try{const body={...req.body};delete body.featureFlags;delete body._snap;delete body._slug;writeBrandDB(su.brandSlug,body);res.json({success:true});}catch(e){res.json({success:false,error:e.message});}});
 app.get('/api/external/sync',async(req,res)=>{
   const su=getSessionUser(req);if(!su)return res.json({success:false,error:'Not logged in'});
   if(su.role!=='Admin')return res.json({success:false,error:'Admin only'});
@@ -6690,6 +6780,8 @@ app.get('/api/external/sync',async(req,res)=>{
   const type=s.EXTERNAL_API_TYPE;
   if(!type)return res.json({success:false,error:'Select a platform first.'});
   const axios=require('axios');
+  // The server must never be used to reach private addresses (the VPS itself, other services on it, cloud metadata).
+  if(s.EXTERNAL_API_BASE_URL){const chk=await _publicUrlCheck(s.EXTERNAL_API_BASE_URL);if(!chk.ok)return res.json({success:false,error:chk.error});}
   try{
     if(type==='github'){
       const repo=s.EXTERNAL_API_PROJECT_KEY;
@@ -6715,8 +6807,10 @@ app.get('/api/external/sync',async(req,res)=>{
     }
     if(type==='custom'){
       if(!s.EXTERNAL_API_BASE_URL)return res.json({success:false,error:'Set a Base URL first.'});
-      const r=await axios.get(s.EXTERNAL_API_BASE_URL,{headers:s.EXTERNAL_API_TOKEN?{Authorization:`Bearer ${s.EXTERNAL_API_TOKEN}`}:{},timeout:10000});
-      return res.json({success:true,message:'Connected to custom endpoint — received a response.',sample:typeof r.data==='object'?r.data:String(r.data).substring(0,200)});
+      const r=await axios.get(s.EXTERNAL_API_BASE_URL,{headers:s.EXTERNAL_API_TOKEN?{Authorization:`Bearer ${s.EXTERNAL_API_TOKEN}`}:{},timeout:10000,maxRedirects:0,maxContentLength:1000000});
+      // Only a short preview goes back to the browser, never the whole response.
+      const preview=(typeof r.data==='object'?JSON.stringify(r.data):String(r.data)).substring(0,200);
+      return res.json({success:true,message:`Connected to custom endpoint — received a response (HTTP ${r.status}).`,sample:preview});
     }
     if(type==='gitlab'){
       const project=s.EXTERNAL_API_PROJECT_KEY;
@@ -6756,6 +6850,7 @@ async function createExternalIssue(db,ticket){
   const type=s.EXTERNAL_API_TYPE;
   if(!type)return null;
   const axios=require('axios');
+  if(s.EXTERNAL_API_BASE_URL){const chk=await _publicUrlCheck(s.EXTERNAL_API_BASE_URL);if(!chk.ok){console.warn('[ExternalIssue] blocked base URL:',chk.error);return null;}}
   try{
     if(type==='github'){
       const repo=s.EXTERNAL_API_PROJECT_KEY;
@@ -6870,13 +6965,15 @@ app.get('/csat',(req,res)=>{
       const idx=surveys.findIndex(s=>s.token===token);
       if(idx>=0){
         found=true;
-        if(rating&&!surveys[idx].rating){
-          surveys[idx].rating=parseInt(rating);
+        // Only 1 to 5 is a rating (any number used to be stored, skewing averages; a huge one broke this page).
+        const rv=parseInt(rating,10);
+        if(rv>=1&&rv<=5&&!surveys[idx].rating){
+          surveys[idx].rating=rv;
           surveys[idx].respondedAt=nowIST();
           db.csatSurveys=surveys;
           writeBrandDB(slug,db);
         }
-        const r=surveys[idx].rating;
+        const r=Math.max(0,Math.min(5,parseInt(surveys[idx].rating,10)||0));
         const emoji=r>=4?'😊':r>=3?'😐':'😕';
         const msg=r>=4?'Thank you! We\'re glad we could help.':r>=3?'Thank you for your feedback. We\'ll work to improve.':'We\'re sorry to hear that. We\'ll do better next time.';
         return res.send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Thank You</title></head><body style="margin:0;background:#f0f2f5;font-family:Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;"><div style="max-width:400px;text-align:center;background:#fff;border-radius:16px;padding:40px;box-shadow:0 4px 24px rgba(0,0,0,.08);"><div style="font-size:52px;margin-bottom:16px;">${emoji}</div><h2 style="margin:0 0 10px;font-size:22px;font-weight:800;color:#111827;">${msg}</h2>${r?'<div style="margin:16px 0;font-size:32px;">'+'⭐'.repeat(r)+'</div>':''}<p style="color:#6b7280;font-size:14px;margin:10px 0 0;">You rated your experience: <strong>${r||'?'}/5</strong></p><p style="color:#9ca3af;font-size:12px;margin:16px 0 0;">Powered by Resolvo</p></div></body></html>`);
@@ -6998,6 +7095,8 @@ app.post('/api/signup',async(req,res)=>{
   if(_RESERVED_EMAIL.test(email.trim()))return res.json({success:false,error:'Please use a real work email address.'});
   if(!(await _verifyTurnstile(req.body.turnstileToken,clientIp)))return res.json({success:false,error:'Please complete the security check and try again.'});
   if(name.length>80||company.length>80||/[\/\\\u0000-\u001f]|\.\./.test(company)||/[\u0000-\u001f]/.test(name))return res.json({success:false,error:'Name and company must be under 80 characters and cannot contain slashes.'});
+  // Names show up on pages and in emails: markup characters are refused.
+  if(/[<>"`]/.test(company)||/[<>"`]/.test(name))return res.json({success:false,error:'Name and company cannot contain < > " or ` characters.'});
   const owner=readOwner();
   // Check email not already registered
   const existing=(owner.brands||[]).find(b=>b.majorAdminEmail===email);
@@ -7273,16 +7372,18 @@ app.get('/learn',(req,res)=>res.sendFile(path.join(__dirname,'public','learn.htm
 
 // ── PUBLIC ROADMAP (/roadmap/:slug) ────────────────────────────────────────
 app.get('/roadmap/:slug',(req,res)=>{
-  const db=readBrandDB(req.params.slug);
   const owner=readOwner();const brand=(owner.brands||[]).find(b=>b.slug===req.params.slug)||{};
-  const accent=brand.accentColor||'#10B981';const brandName=brand.name||'Roadmap';
+  if(brand.status!=='active')return res.status(404).send('Not found');
+  const db=readBrandDB(req.params.slug);
+  // Everything on this public page is escaped: roadmap items and the workspace name are typed by workspace users.
+  const accent=/^#[0-9a-fA-F]{3,8}$/.test(brand.accentColor||'')?brand.accentColor:'#10B981';const brandName=_escHtml(brand.name||'Roadmap');const H=_escHtml;
   const items=(db.roadmapItems||[]).filter(i=>i.public!==false);
   const planned=items.filter(i=>i.status==='planned').sort((a,b)=>b.votes-a.votes);
   const inprogress=items.filter(i=>i.status==='in-progress');
   const shipped=items.filter(i=>i.status==='shipped').slice(0,10);
   const card=(item,canVote)=>`<div style="background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:16px 18px;margin-bottom:10px;display:flex;align-items:flex-start;gap:14px;">
-    <div style="text-align:center;min-width:48px;"><button onclick="voteItem('${item.id}',this)" style="background:${accent}18;border:1px solid ${accent}44;border-radius:8px;padding:6px 10px;cursor:pointer;font-weight:700;color:${accent};font-size:13px;">▲<br><span>${item.votes||0}</span></button></div>
-    <div style="flex:1;"><div style="font-size:14px;font-weight:700;color:#111827;">${item.title||''}</div>${item.description?'<div style="font-size:13px;color:#6b7280;margin-top:4px;">'+item.description+'</div>':''}<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">${(item.tags||[]).map(t=>'<span style="font-size:11px;background:#f3f4f6;padding:2px 8px;border-radius:12px;color:#374151;">'+t+'</span>').join('')}</div></div></div>`;
+    <div style="text-align:center;min-width:48px;"><button onclick="voteItem('${H(String(item.id||'').replace(/[^A-Za-z0-9_-]/g,''))}',this)" style="background:${accent}18;border:1px solid ${accent}44;border-radius:8px;padding:6px 10px;cursor:pointer;font-weight:700;color:${accent};font-size:13px;">▲<br><span>${item.votes||0}</span></button></div>
+    <div style="flex:1;"><div style="font-size:14px;font-weight:700;color:#111827;">${H(item.title||'')}</div>${item.description?'<div style="font-size:13px;color:#6b7280;margin-top:4px;">'+H(item.description)+'</div>':''}<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">${(Array.isArray(item.tags)?item.tags:[]).map(t=>'<span style="font-size:11px;background:#f3f4f6;padding:2px 8px;border-radius:12px;color:#374151;">'+H(t)+'</span>').join('')}</div></div></div>`;
   res.send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${brandName} Roadmap</title>
 <style>*{box-sizing:border-box;margin:0;padding:0;}body{background:#f8fafc;font-family:-apple-system,Arial,sans-serif;color:#111827;}.container{max-width:800px;margin:0 auto;padding:24px 16px;}.header{background:linear-gradient(135deg,${accent},${accent}cc);padding:32px;border-radius:16px;color:#fff;margin-bottom:28px;}.header h1{font-size:28px;font-weight:800;margin-bottom:6px;}.tabs{display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap;}.tab{padding:8px 18px;border-radius:20px;font-size:13px;font-weight:600;cursor:pointer;border:2px solid #e5e7eb;background:#fff;transition:all .15s;}.tab.active{background:${accent};color:#fff;border-color:${accent};}section{display:none;}.section.active{display:block;}h2{font-size:16px;font-weight:700;margin-bottom:12px;color:#374151;}</style></head>
 <body><div class="container">
@@ -7290,10 +7391,10 @@ app.get('/roadmap/:slug',(req,res)=>{
 <div class="tabs"><button class="tab active" onclick="showTab('planned')">📋 Planned (${planned.length})</button><button class="tab" onclick="showTab('progress')">🚀 In Progress (${inprogress.length})</button><button class="tab" onclick="showTab('shipped')">✅ Shipped (${shipped.length})</button></div>
 <section id="tab-planned" class="section active"><h2>Planned Features</h2>${planned.map(i=>card(i,true)).join('')||'<p style="color:#9ca3af;padding:20px;text-align:center;">No planned items yet.</p>'}</section>
 <section id="tab-progress" class="section"><h2>In Progress</h2>${inprogress.map(i=>card(i,false)).join('')||'<p style="color:#9ca3af;padding:20px;text-align:center;">Nothing in progress right now.</p>'}</section>
-<section id="tab-shipped" class="section"><h2>Recently Shipped</h2>${shipped.map(i=>'<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f3f4f6;"><span style="font-size:18px;">✅</span><div><div style="font-size:14px;font-weight:600;">'+(i.title||'')+'</div><div style="font-size:12px;color:#9ca3af;">'+(i.shippedAt||'').split('T')[0]+'</div></div></div>').join('')||'<p style="color:#9ca3af;padding:20px;text-align:center;">Nothing shipped yet.</p>'}</section>
+<section id="tab-shipped" class="section"><h2>Recently Shipped</h2>${shipped.map(i=>'<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f3f4f6;"><span style="font-size:18px;">✅</span><div><div style="font-size:14px;font-weight:600;">'+H(i.title||'')+'</div><div style="font-size:12px;color:#9ca3af;">'+H(String(i.shippedAt||'').split('T')[0])+'</div></div></div>').join('')||'<p style="color:#9ca3af;padding:20px;text-align:center;">Nothing shipped yet.</p>'}</section>
 </div>
 <script>function showTab(t){document.querySelectorAll('.section').forEach(s=>s.classList.remove('active'));document.querySelectorAll('.tab').forEach(s=>s.classList.remove('active'));document.getElementById('tab-'+t).classList.add('active');event.target.classList.add('active');}
-function voteItem(id,btn){fetch('/api/roadmap-vote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:'${req.params.slug}',id})}).then(r=>r.json()).then(d=>{if(d.success){const n=btn.querySelector('span');if(n)n.textContent=d.votes;btn.disabled=true;btn.style.opacity='.5';}else alert(d.error||'Already voted');});}</script>
+function voteItem(id,btn){fetch('/api/roadmap-vote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:${JSON.stringify(_assertSlug(req.params.slug))},id})}).then(r=>r.json()).then(d=>{if(d.success){const n=btn.querySelector('span');if(n)n.textContent=d.votes;btn.disabled=true;btn.style.opacity='.5';}else alert(d.error||'Already voted');});}</script>
 </body></html>`);
 });
 
@@ -7999,6 +8100,18 @@ function _presenceMark(slug,email){if(!slug||!email)return;(_presence[slug]=_pre
 function _presenceDrop(slug,email){if(slug&&email&&_presence[slug])delete _presence[slug][String(email).toLowerCase()];}
 function _presenceSeenMin(slug,email,now){const t=(_presence[slug]||{})[String(email).toLowerCase()];return t?Math.max(0,Math.floor(((now||Date.now())-t)/60000)):null;}
 const viewingStates = {}; // { brandSlug: { ticketId: { email, name, at } } }
+// "Who is viewing" entries are only meaningful for a few minutes: drop old ones so the map cannot grow forever.
+setInterval(() => {
+  const cutoff = Date.now() - 30 * 60000;
+  for (const slug of Object.keys(viewingStates)) {
+    const bySlug = viewingStates[slug];
+    for (const tid of Object.keys(bySlug)) {
+      for (const em of Object.keys(bySlug[tid])) if (!bySlug[tid][em] || bySlug[tid][em].at < cutoff) delete bySlug[tid][em];
+      if (!Object.keys(bySlug[tid]).length) delete bySlug[tid];
+    }
+    if (!Object.keys(bySlug).length) delete viewingStates[slug];
+  }
+}, 10 * 60000).unref();
 const VIEW_TTL_MS = 15000;
 
 function getEmailTicketConfig(slug) {
@@ -8219,6 +8332,37 @@ function _businessDeadlineMs(fromMs, budgetMs, wh) {
 //   2. VIP Customers → SLA Speed (vipConfig.slaMultiplier) — a flat speed-up
 //      applied on top of whichever base hours were selected, for ad-hoc VIP
 //      emails/domains that don't warrant a full named policy.
+// End an SLA pause: the paused time is ADDED to what earlier pauses already banked (it used to replace it,
+// so a second pause wiped out the first). Returns the length of this pause in ms.
+function _resumeSla(t) {
+  if (!t || !t.slaPaused) return 0;
+  const startMs = t.slaPausedAt ? new Date(t.slaPausedAt).getTime() : NaN;
+  const extraMs = isNaN(startMs) ? 0 : Math.max(0, Date.now() - startMs);
+  t.slaExtraMs = (t.slaExtraMs || 0) + extraMs;
+  t.slaPaused = false; t.slaPausedAt = null;
+  return extraMs;
+}
+// A WhatsApp/SMS/call message joins the customer's conversation while it is still being worked on (open, pending,
+// on hold, escalated...), not only when its status is exactly 'open'. Otherwise every reply split off a new ticket.
+function _chanJoinable(t) {
+  if (!t || t.mergedInto || t.deleted) return false;
+  return !['resolved', 'closed', 'merged', 'spam'].includes(String(t.status || '').toLowerCase());
+}
+// The customer wrote back: a ticket that was waiting on them or on hold is our turn again, and a paused SLA restarts.
+function _customerRepliedReopen(t) {
+  if (!t) return;
+  const st = String(t.status || '').toLowerCase();
+  if (['pending', 'on-hold', 'on hold', 'waiting', 'awaiting-customer'].includes(st)) {
+    t.timeline = t.timeline || [];
+    t.timeline.push({ event: 'status_changed', by: 'system', byName: 'System', at: nowIST(), detail: `Customer replied: ${t.status} → open` });
+    t.status = 'open';
+  }
+  if (t.slaPaused) {
+    const ms = _resumeSla(t);
+    t.timeline = t.timeline || [];
+    t.timeline.push({ event: 'sla_resumed', by: 'system', byName: 'System', at: nowIST(), detail: `Customer replied; SLA extended by ${Math.round(ms / 60000)}m` });
+  }
+}
 function getTicketSLAInfo(db, ticket) {
   if (ticket && (ticket.channel === 'listening' || ticket.imported)) return { slaHours: 0, slaDeadline: null, slaBreached: false, slaRisk: false, slaHoursRemaining: null, slaPolicyName: null };   // a public mention has no customer waiting
   const slaConfig = db.slaConfig || { Critical: 4, High: 8, Medium: 24, Low: 72 };
@@ -8239,15 +8383,17 @@ function getTicketSLAInfo(db, ticket) {
   // createdDate — fall back to lastActivity, then "now", rather than
   // producing an Invalid Date that throws on toISOString() below.
   const createdMs = (() => {
-    const c = new Date(ticket.createdDate);
+    const c = new Date(ticket.createdDate || ticket.createdAt);   // WhatsApp/SMS/call tickets made before Dec 2026 only have createdAt
     if (!isNaN(c.getTime())) return c.getTime();
     const l = new Date(ticket.lastActivity);
     return !isNaN(l.getTime()) ? l.getTime() : Date.now();
   })();
   const wh = db.workingHours;
   const budgetMs = slaHours * 3600000 + pausedMs + activePauseMs;
+  // With business hours on, paused time is wall-clock time: it moves the start, it is not added as business hours
+  // (a Friday-evening-to-Monday pause used to add ~63 business hours, about 7 working days).
   const deadline = (wh && wh.slaRespectsHours)
-    ? new Date(_businessDeadlineMs(createdMs, budgetMs, wh))
+    ? new Date(_businessDeadlineMs(createdMs + pausedMs + activePauseMs, slaHours * 3600000, wh))
     : new Date(createdMs + budgetMs);
   const now = new Date();
   const hoursRemaining = (deadline - now) / 3600000;
@@ -8457,25 +8603,36 @@ async function createTicketFromEmail(slug, emailData) {
 
   // Check if this is a reply to an existing ticket thread
   // Method 1: inReplyTo header matches a stored incoming message ID
-  let existingTicket = emailData.inReplyTo ? (db.tickets || []).find(t =>
-    t.messageIds && t.messageIds.includes(emailData.inReplyTo)
+  // Method 1b: any id in the References header (mail clients keep the whole chain there, In-Reply-To has only the last one)
+  const _refIds = [emailData.inReplyTo, ...(Array.isArray(emailData.references) ? emailData.references : String(emailData.references || '').split(/\s+/))].map(x => String(x || '').trim()).filter(Boolean);
+  let existingTicket = _refIds.length ? (db.tickets || []).find(t =>
+    t.messageIds && _refIds.some(id => t.messageIds.includes(id))
   ) : null;
 
-  // Method 2: Body contains "Ref: TKT-XXXXXXXX" (agent reply quoted back by customer)
+  // Method 1c: same Gmail conversation (our replies are sent into the ticket's Gmail thread)
+  if (!existingTicket && emailData.gmailThreadId) {
+    existingTicket = (db.tickets || []).find(t => t.gmailThreadId && t.gmailThreadId === emailData.gmailThreadId);
+  }
+
+  // Method 2: Body or subject contains the ticket number (our acknowledgement subject carries it; agent replies carry "Ref: TKT-…")
   if (!existingTicket) {
     const bodyText = (emailData.text || emailData.html || '');
     const tktRef = bodyText.match(/Ref:\s*(TKT-[A-F0-9]{8})/i);
     if (tktRef) existingTicket = (db.tickets || []).find(t => t.id === tktRef[1]);
+    // A ticket number in the subject only counts when the same person writes (anyone can type a number into a subject)
+    const subjRef = !existingTicket && subjectRaw.match(/\b(TKT-[A-F0-9]{8})\b/i);
+    if (subjRef) existingTicket = (db.tickets || []).find(t => String(t.id).toUpperCase() === subjRef[1].toUpperCase() && _lc(t.from) === _lc(emailData.from));
   }
 
-  // Method 3: Subject match (strip Re:/Fwd:) + same sender + ticket not closed
+  // Method 3: Subject match (strip any number of Re:/Fwd: and our "[Brand]" prefix) + same sender + ticket not closed
   if (!existingTicket) {
-    const cleanSubj = subjectRaw.replace(/^(Re|Fwd|RE|FW|AW|SV):\s*/gi, '').trim();
+    const _cleanSubject = s => { let x = String(s || ''), prev; do { prev = x; x = x.replace(/^\s*(re|fwd?|fw|aw|sv|antw)\s*(\[\d+\])?\s*:\s*/i, '').replace(/^\s*\[[^\]]{1,80}\]\s*/, ''); } while (x !== prev); return x.trim().toLowerCase(); };
+    const cleanSubj = _cleanSubject(subjectRaw);
     if (cleanSubj && emailData.from) {
       existingTicket = (db.tickets || []).find(t =>
-        t.from === emailData.from &&
+        _lc(t.from) === _lc(emailData.from) &&
         !['resolved','closed'].includes(t.status) &&
-        t.subject && t.subject.replace(/^(Re|Fwd|RE|FW|AW|SV):\s*/gi, '').trim() === cleanSubj
+        t.subject && _cleanSubject(t.subject) === cleanSubj
       );
     }
   }
@@ -8497,6 +8654,8 @@ async function createTicketFromEmail(slug, emailData) {
     const wasClosedOrResolved = ['resolved','closed'].includes(existingTicket.status);
     existingTicket.status = wasClosedOrResolved ? 'open' : existingTicket.status;
     if (wasClosedOrResolved) console.log(`[EmailTicket] Ticket ${existingTicket.id} re-opened by customer reply`);
+    // Waiting on the customer / on hold: their reply puts the ticket back in our queue and restarts the SLA clock
+    _customerRepliedReopen(existingTicket);
     existingTicket.lastActivity = nowIST();
     existingTicket.messageIds = [...(existingTicket.messageIds || []), emailData.messageId];
     db.processedEmailIds = db.processedEmailIds || [];
@@ -8508,7 +8667,11 @@ async function createTicketFromEmail(slug, emailData) {
 
   // Create new ticket
   const ticketId = generateTicketId(slug);
-  const now = emailData.date || nowIST();
+  // The sender's Date header is not trusted for the SLA clock: a date in the future would never breach, and old mail
+  // picked up on the first inbox connect (or after downtime) would be "breached" at once and fire every alert.
+  // Within 2 hours we keep the sender's time; otherwise the ticket starts when we received it.
+  const _hdrMs = Date.parse(emailData.date || '');
+  const now = (!isNaN(_hdrMs) && _hdrMs <= Date.now() + 5 * 60000 && Date.now() - _hdrMs <= 2 * 3600000) ? emailData.date : nowIST();
 
   // VIP detection
   const vipCfg = db.vipConfig || {};
@@ -8756,7 +8919,7 @@ async function _doPollBrandInbox(slug) {
                 const parsed = await simpleParser(buf);
                 const msgId = parsed.messageId;
                 if (msgId && processedSet.has(msgId)) continue;
-                await createTicketFromEmail(slug, { messageId: msgId, inReplyTo: parsed.inReplyTo, subject: decodeMimeWords(parsed.subject)||'(No Subject)', from: parsed.from?.value?.[0]?.address||'', fromName: parsed.from?.value?.[0]?.name||'', text: parsed.text||'', html: parsed.html||parsed.textAsHtml||'', date: parsed.date?.toISOString()||nowIST(), autoGenerated: _isAutoGeneratedMail(parsed), bulk: _isBulkMail(parsed) });
+                await createTicketFromEmail(slug, { messageId: msgId, inReplyTo: parsed.inReplyTo, references: parsed.references,subject: decodeMimeWords(parsed.subject)||'(No Subject)', from: parsed.from?.value?.[0]?.address||'', fromName: parsed.from?.value?.[0]?.name||'', text: parsed.text||'', html: parsed.html||parsed.textAsHtml||'', date: parsed.date?.toISOString()||nowIST(), autoGenerated: _isAutoGeneratedMail(parsed), bulk: _isBulkMail(parsed) });
               } catch(e) { console.error('[EmailTicket] Seed parse error:', e.message); }
             }
             const d2 = readBrandDB(slug);
@@ -8801,6 +8964,7 @@ async function _doPollBrandInbox(slug) {
                 const emailData = {
                   messageId: msgId,
                   inReplyTo: parsed.inReplyTo,
+                  references: parsed.references,
                   subject: decodeMimeWords(parsed.subject) || '(No Subject)',
                   from: parsed.from?.value?.[0]?.address || '',
                   fromName: parsed.from?.value?.[0]?.name || '',
@@ -9418,6 +9582,54 @@ app.post('/api/webhook/gmail-push',async(req,res)=>{
   }catch(e){console.error('[GmailPush] Webhook error:',e.message);}
 });
 
+// One-time catch-up for a Gmail-connected inbox: looks at inbox mail from the last `days` days (at most `max` messages)
+// and turns any message not seen before (by Message-ID) into a ticket or a reply, exactly like a push would.
+// Old mail gets the time we received it as its start (see createTicketFromEmail), so it does not fire breach alerts.
+const _gmailCatchUpRunning=new Set();
+async function _gmailCatchUp(slug,days=3,max=100){
+  if(_gmailCatchUpRunning.has(slug))return 0;
+  _gmailCatchUpRunning.add(slug);
+  try{
+    const db=readBrandDB(slug);const oauth=db.emailTicketing?.gmailOAuth;
+    if(!oauth?.refreshToken)return 0;
+    const{google}=require('googleapis');const{simpleParser}=require('mailparser');
+    const client=_gmailOAuthClient();
+    client.setCredentials({access_token:oauth.accessToken,refresh_token:oauth.refreshToken});
+    const gmail=google.gmail({version:'v1',auth:client});
+    const list=await GmailFetch.fetchWithRetry(()=>gmail.users.messages.list({userId:'me',q:`in:inbox newer_than:${days}d`,maxResults:max}));
+    if(list.failed)throw list.error;
+    const ids=((list.value&&list.value.data&&list.value.data.messages)||[]).map(m=>m.id).reverse();   // oldest first
+    const processed=new Set(_openDB(slug).prepare('SELECT id FROM processed_email_ids').pluck().all());
+    const blockList=(db.emailTicketing?.senderBlocklist||'').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
+    const selfAddr=(oauth.email||'').toLowerCase();
+    let added=0;
+    for(const id of ids){
+      try{
+        const metaR=await GmailFetch.fetchWithRetry(()=>gmail.users.messages.get({userId:'me',id,format:'metadata',metadataHeaders:['From','Message-ID']}));
+        if(metaR.gone||metaR.failed)continue;
+        const hs=metaR.value.data.payload?.headers||[];
+        const mid=(hs.find(h=>/^message-id$/i.test(h.name))||{}).value;
+        if(mid&&processed.has(mid))continue;
+        const fromLow=String((hs.find(h=>h.name==='From')||{}).value||'').toLowerCase();
+        if((selfAddr&&fromLow.includes(selfAddr)&&fromLow.includes('resolvo monitor'))||blockList.some(b=>fromLow.includes(b)))continue;
+        const rawR=await GmailFetch.fetchWithRetry(()=>gmail.users.messages.get({userId:'me',id,format:'raw'}));
+        if(rawR.gone||rawR.failed)continue;
+        const parsed=await simpleParser(Buffer.from(rawR.value.data.raw,'base64url').toString('utf-8'));
+        if(parsed.messageId&&processed.has(parsed.messageId))continue;
+        const r=await createTicketFromEmail(slug,{
+          messageId:parsed.messageId,inReplyTo:parsed.inReplyTo,references:parsed.references,
+          subject:parsed.subject||'(No Subject)',from:parsed.from?.value?.[0]?.address||'',fromName:parsed.from?.value?.[0]?.name||'',
+          text:parsed.text||'',html:parsed.html||parsed.textAsHtml||'',date:parsed.date?.toISOString()||nowIST(),
+          autoGenerated:_isAutoGeneratedMail(parsed),bulk:_isBulkMail(parsed),gmailThreadId:rawR.value.data.threadId||null
+        });
+        if(parsed.messageId)processed.add(parsed.messageId);
+        if(r)added++;
+      }catch(e){console.error('[GmailCatchUp]',slug,e.message);}
+    }
+    console.log(`[GmailCatchUp] ${slug}: looked at ${ids.length} recent message(s), ${added} added`);
+    return added;
+  }finally{_gmailCatchUpRunning.delete(slug);}
+}
 async function _processGmailHistory(slug,newHistoryId){
   const db=readBrandDB(slug);
   const oauth=db.emailTicketing?.gmailOAuth;
@@ -9490,7 +9702,7 @@ async function _processGmailHistory(slug,newHistoryId){
         const parsed=await simpleParser(raw);
         if(parsed.messageId&&processedSet.has(parsed.messageId))continue;
         await createTicketFromEmail(slug,{
-          messageId:parsed.messageId,inReplyTo:parsed.inReplyTo,
+          messageId:parsed.messageId,inReplyTo:parsed.inReplyTo,references:parsed.references,
           subject:parsed.subject||'(No Subject)',
           from:parsed.from?.value?.[0]?.address||'',
           fromName:parsed.from?.value?.[0]?.name||'',
@@ -9507,18 +9719,18 @@ async function _processGmailHistory(slug,newHistoryId){
     const d2=readBrandDB(slug);
     if(d2.emailTicketing?.gmailOAuth)d2.emailTicketing.gmailOAuth.historyId=newHistoryId;
     // a message Gmail would not give us after several tries is not skipped for good: the one-time catch-up (same as when the history has expired) picks it up from the mailbox
-    if(needCatchUp&&d2.emailTicketing)d2.emailTicketing.lastUID=0;
     writeBrandDB(slug,d2);
-    if(needCatchUp)try{startEmailPoller(slug);}catch(e2){console.error('[GmailPush] catch-up could not start:',e2.message);}
+    // The catch-up reads the mailbox through the Gmail API. (It used to restart the IMAP poller, which does nothing once
+    // Gmail is connected, so missed mail was lost for good.)
+    if(needCatchUp)_gmailCatchUp(slug).catch(e2=>console.error('[GmailPush] catch-up failed:',e2.message));
   }catch(e){
-    // historyId too old — full reseed via IMAP as fallback
+    // historyId too old: read the recent inbox instead
     if(e.code===404||String(e.message).includes('historyId')){
-      console.warn(`[GmailPush] History expired for ${slug} — resetting IMAP cursor for catch-up`);
+      console.warn(`[GmailPush] History expired for ${slug} — running a Gmail catch-up of the recent inbox`);
       const d2=readBrandDB(slug);
       if(d2.emailTicketing?.gmailOAuth)d2.emailTicketing.gmailOAuth.historyId=newHistoryId;
-      if(d2.emailTicketing)d2.emailTicketing.lastUID=0; // triggers IMAP seed on next poll
       writeBrandDB(slug,d2);
-      startEmailPoller(slug); // one-time IMAP catch-up
+      _gmailCatchUp(slug).catch(e2=>console.error('[GmailPush] catch-up failed:',e2.message));
     }else{
       console.error(`[GmailPush] History error for ${slug}:`,e.message);
     }
@@ -10716,10 +10928,13 @@ function runBackgroundJobs(){
         const now=new Date();
         const in15m=new Date(now.getTime()+900000);
         const in2h=new Date(now.getTime()+7200000);
+        let markedPast=false;
         const toRemind=(db.appointments||[]).filter(a=>{
           if(a.status==='cancelled'||a.reminderSent)return false;
           const aptDt=new Date(a.date+'T'+a.time+':00+05:30');
-          // Send if appointment is within next 2hrs OR already passed (any time)
+          // Only appointments still ahead of us (within 2 hours). A past one never gets a "reminder"
+          // (it used to email "in about -1440 minutes"); it is marked so it is not looked at again.
+          if(isNaN(aptDt)||aptDt<=now){a.reminderSent=true;a.reminderSkipped='past';markedPast=true;return false;}
           return aptDt<=in2h;
         });
         if(toRemind.length>0)console.log(`[Reminders] ${nowIST()} — ${brand.slug}: ${toRemind.length} appointment(s) to remind`);
@@ -10730,13 +10945,13 @@ function runBackgroundJobs(){
             const minsAway=Math.round((aptDt-now)/60000);
             const label=minsAway>=60?'in about '+Math.round(minsAway/60)+' hour(s)':'in about '+minsAway+' minutes';
             await sendBrandEmail(brand.slug,apt.customerEmail,`⏰ Reminder: Appointment ${label} — ${brand.name}`,
-              `<p>Hi ${apt.customerName},</p><p>Reminder: You have an appointment <strong>${label}</strong> at ${apt.time}.</p><p>Topic: ${apt.topic}</p><p style="font-size:12px;color:#9ca3af;">Date: ${apt.date}</p>`,
+              `<p>Hi ${_escHtml(apt.customerName)},</p><p>Reminder: You have an appointment <strong>${label}</strong> at ${_escHtml(apt.time)}.</p><p>Topic: ${_escHtml(apt.topic)}</p><p style="font-size:12px;color:#9ca3af;">Date: ${_escHtml(apt.date)}</p>`,
               `Reminder: Your appointment is ${label} at ${apt.time}`).catch(e=>console.error('[Reminders] Email error:',e.message));
             db.appointments[idx].reminderSent=true;
             console.log(`[Reminders] Sent to ${apt.customerEmail} for ${apt.date} ${apt.time} (${brand.slug})`);
           }
         }
-        if(toRemind.length>0)writeBrandDB(brand.slug,db);
+        if(toRemind.length>0||markedPast)writeBrandDB(brand.slug,db);
       }catch(e){console.error('[Reminders] Error:',e.message);}
     }
   });
@@ -10916,7 +11131,9 @@ function runBackgroundJobs(){
 app.post('/deploy-webhook',express.json(),(req,res)=>{
   const secret=process.env.DEPLOY_SECRET||'';
   const token=req.headers['x-deploy-token']||'';
-  if(secret&&token!==secret)return res.status(401).json({error:'Invalid token'});
+  // No secret set (or the example value) means the webhook is switched off, not open to anyone.
+  if(!secret||secret==='changeme'||secret.length<16)return res.status(403).json({error:'Deploy webhook is not configured'});
+  {const crypto=require('crypto');const a=Buffer.from(String(token)),b=Buffer.from(secret);if(a.length!==b.length||!crypto.timingSafeEqual(a,b))return res.status(401).json({error:'Invalid token'});}
   if(req.body?.ref!=='refs/heads/main')return res.json({message:'Not main branch, skipped'});
   res.json({message:'Deploy triggered'});
   const{exec}=require('child_process');
@@ -11959,9 +12176,12 @@ setInterval(async()=>{
       for(const ticket of(db.tickets||[]).filter(t=>t.status==='open'&&t.from)){
         const lastReply=(ticket.thread||[]).filter(m=>m.type==='reply').pop();
         if(!lastReply)continue;// no agent reply yet
-        const lastCustomer=(ticket.thread||[]).filter(m=>m.type!=='reply'&&m.type!=='note').pop();
-        const lastCustomerTime=lastCustomer?new Date(lastCustomer.timestamp):new Date(ticket.createdAt);
-        if(lastCustomerTime<cutoff&&!ticket.silenceFollowUpSent){
+        // Only when WE spoke last (the customer has not answered our reply). If the customer wrote after our reply,
+        // they are waiting on us and "Did our last reply help?" would be wrong.
+        const lastMsg=(ticket.thread||[]).filter(m=>m.type!=='note'&&m.type!=='system').pop();
+        if(!lastMsg||lastMsg.type!=='reply')continue;
+        const lastReplyTime=new Date(lastReply.timestamp);
+        if(!isNaN(lastReplyTime)&&lastReplyTime<cutoff&&!ticket.silenceFollowUpSent){
           const owner2=readOwner();const b=(owner2.brands||[]).find(x=>x.slug===brand.slug)||{};
           await sendBrandEmail(brand.slug,ticket.from,`Following up on your request — ${b.name||brand.slug}`,`<div style="font-family:Arial;max-width:520px;padding:24px;"><p>Hi there,</p><p>We wanted to check in on your support request <strong>${ticket.id}</strong> — ${ticket.subject}.</p><p>Did our last reply help? Let us know and we can close this out, or continue if you still need assistance.</p><p style="color:#6b7280;font-size:13px;">— ${b.name||'Support Team'}</p></div>`,`Following up on ${ticket.id}`).catch(()=>{});
           ticket.silenceFollowUpSent=nowIST();
@@ -12591,7 +12811,7 @@ async function handleIncomingWhatsAppMessage(brandSlug,{from,body,profileName,wa
   const db=readBrandDB(brandSlug);
   // Remember that this number really receives messages (before any filtering), so the setup checklist can show it working.
   {const s=db.whatsappStatus||{};db.whatsappStatus={...s,lastInboundAt:nowIST(),inboundCount:(s.inboundCount||0)+1};}
-  const existingIdx=(db.tickets||[]).findIndex(t=>t.whatsappFrom===waId&&t.status==='open');
+  const existingIdx=(db.tickets||[]).findIndex(t=>t.whatsappFrom===waId&&_chanJoinable(t));
   // Spam/flood guard only applies to brand-new conversations — an ongoing
   // thread with a real customer should never be silently dropped.
   if(existingIdx<0&&isChannelSpam(db,from,body,'whatsapp')){
@@ -12607,11 +12827,12 @@ async function handleIncomingWhatsAppMessage(brandSlug,{from,body,profileName,wa
     db.tickets[existingIdx].thread=db.tickets[existingIdx].thread||[];
     db.tickets[existingIdx].thread.push({id:generateId('MSG'),type:'incoming',from,fromName:profileName||from,body,timestamp:nowIST(),channel:'whatsapp'});
     db.tickets[existingIdx].lastActivity=nowIST();
+    _customerRepliedReopen(db.tickets[existingIdx]);
   }else{
     db.tickets=db.tickets||[];
     const thread=[{id:generateId('MSG'),type:'incoming',from,fromName:profileName||from,body,timestamp:nowIST(),channel:'whatsapp'}];
     if(botRule)thread.push({id:generateId('MSG'),type:'reply',from:'bot',fromName:'Auto-Reply Bot',body:botRule.response,timestamp:nowIST(),channel:'whatsapp',botHandled:true});
-    const waTicket={id:ticketId,subject:`WhatsApp: ${body.substring(0,60)}`,body,from,fromName:profileName||from,whatsappFrom:waId,channel:'whatsapp',status:botRule?'resolved':'open',botHandled:!!botRule,priority:'Medium',createdAt:nowIST(),lastActivity:nowIST(),thread};
+    const waTicket={id:ticketId,subject:`WhatsApp: ${body.substring(0,60)}`,body,from,fromName:profileName||from,whatsappFrom:waId,channel:'whatsapp',status:botRule?'resolved':'open',botHandled:!!botRule,priority:'Medium',createdAt:nowIST(),createdDate:nowIST(),lastActivity:nowIST(),thread};
     tagTicketSentiment(waTicket,body);
     db.tickets.unshift(waTicket);
   }
@@ -12623,9 +12844,22 @@ async function handleIncomingWhatsAppMessage(brandSlug,{from,body,profileName,wa
   console.log(`[WhatsApp] Ticket ${ticketId} from ${from} (${brandSlug})${botRule?' — auto-resolved by bot':''}`);
 }
 
+// Twilio signs every webhook with the account's Auth Token (X-Twilio-Signature). Without this check anyone could
+// post a message "from" a real customer's number into their ticket, or make the brand's bot reply on its Twilio bill.
+// TWILIO_VERIFY_SIGNATURE=off switches the check off (local tests only).
+function _twilioSigOk(req,authToken){
+  if(String(process.env.TWILIO_VERIFY_SIGNATURE||'').toLowerCase()==='off')return true;
+  const sig=req.headers['x-twilio-signature'];
+  if(!sig||!authToken)return false;
+  let tw;try{tw=require('twilio');}catch(e){return false;}
+  const urls=[String(BASE_URL||'').replace(/\/$/,'')+req.originalUrl,`https://${req.get('host')}${req.originalUrl}`,`${req.protocol}://${req.get('host')}${req.originalUrl}`];
+  return [...new Set(urls)].some(u=>{try{return tw.validateRequest(authToken,sig,u,req.body||{});}catch(e){return false;}});
+}
 app.post('/api/whatsapp/webhook',async(req,res)=>{
   // Standard Twilio WhatsApp webhook
   const{From,To,Body,ProfileName,WaId}=req.body;
+  // A message must say which number it was sent to: never fall back to "the first workspace that matches".
+  if(!To){console.log('[WhatsApp] Webhook without To — ignored');return res.status(200).send('<Response></Response>');}
   console.log(`[WhatsApp] Inbound webhook: From=${From} To=${To} WaId=${WaId} Body=${JSON.stringify(Body)}`);
   if(!From||!Body){console.log('[WhatsApp] Webhook received but missing From/Body — payload:',JSON.stringify(req.body));return res.status(200).send('<Response></Response>');}
   const toNorm=_normalizeWaNumber(To);
@@ -12640,6 +12874,7 @@ app.post('/api/whatsapp/webhook',async(req,res)=>{
       if((db.whatsappProvider||'twilio')==='cloud')continue; // this brand receives via the direct-Meta webhook instead
       if(!db.features?.whatsappNumber)continue;
       if(toNorm&&_normalizeWaNumber(db.features.whatsappNumber)!==toNorm)continue;
+      if(!_twilioSigOk(req,(db.whatsappConfig||{}).authToken||process.env.TWILIO_AUTH_TOKEN)){console.warn(`[WhatsApp] Rejected a webhook for ${brand.slug}: Twilio signature missing or wrong`);return res.status(403).send('<Response></Response>');}
       await handleIncomingWhatsAppMessage(brand.slug,{from:From,body:Body,profileName:ProfileName,waId:WaId},async(replyText)=>{
         const waCfg=db.whatsappConfig||{};
         if(waCfg.accountSid&&waCfg.authToken&&waCfg.number){
@@ -12820,7 +13055,7 @@ app.get('/api/social-oauth/:platform/callback',async(req,res)=>{
 // ── SMS webhook (Twilio) — same shape/logic as WhatsApp, plain phone numbers ──
 app.post('/api/sms/webhook',async(req,res)=>{
   const{From,To,Body,MessageSid}=req.body;
-  if(!From||!Body)return res.status(200).send('<Response></Response>');
+  if(!From||!Body||!To)return res.status(200).send('<Response></Response>');
   const toNorm=_normalizeWaNumber(To);
   const owner=readOwner();
   let handled=false;
@@ -12830,7 +13065,8 @@ app.post('/api/sms/webhook',async(req,res)=>{
       const smsCfg=db.smsConfig||{};
       if(!smsCfg.enabled||!smsCfg.number)continue;
       if(toNorm&&_normalizeWaNumber(smsCfg.number)!==toNorm)continue;
-      const existingIdx=(db.tickets||[]).findIndex(t=>t.channel==='sms'&&t.from===From&&t.status==='open');
+      if(!_twilioSigOk(req,smsCfg.authToken||process.env.TWILIO_AUTH_TOKEN)){console.warn(`[SMS] Rejected a webhook for ${brand.slug}: Twilio signature missing or wrong`);return res.status(403).send('<Response></Response>');}
+      const existingIdx=(db.tickets||[]).findIndex(t=>t.channel==='sms'&&t.from===From&&_chanJoinable(t));
       if(existingIdx<0&&isChannelSpam(db,From,Body,'sms')){
         console.log(`[SMS] Dropped spam/duplicate from ${From} (${brand.slug})`);
         handled=true;break;
@@ -12840,9 +13076,10 @@ app.post('/api/sms/webhook',async(req,res)=>{
         db.tickets[existingIdx].thread=db.tickets[existingIdx].thread||[];
         db.tickets[existingIdx].thread.push({id:generateId('MSG'),type:'incoming',from:From,fromName:From,body:Body,timestamp:nowIST(),channel:'sms'});
         db.tickets[existingIdx].lastActivity=nowIST();
+        _customerRepliedReopen(db.tickets[existingIdx]);
       }else{
         db.tickets=db.tickets||[];
-        const smsTicket={id:ticketId,subject:`SMS: ${Body.substring(0,60)}`,body:Body,from:From,fromName:From,channel:'sms',status:'open',priority:'Medium',createdAt:nowIST(),lastActivity:nowIST(),thread:[{id:generateId('MSG'),type:'incoming',from:From,fromName:From,body:Body,timestamp:nowIST(),channel:'sms'}]};
+        const smsTicket={id:ticketId,subject:`SMS: ${Body.substring(0,60)}`,body:Body,from:From,fromName:From,channel:'sms',status:'open',priority:'Medium',createdAt:nowIST(),createdDate:nowIST(),lastActivity:nowIST(),thread:[{id:generateId('MSG'),type:'incoming',from:From,fromName:From,body:Body,timestamp:nowIST(),channel:'sms'}]};
         tagTicketSentiment(smsTicket,Body);
         db.tickets.unshift(smsTicket);
       }
@@ -12961,6 +13198,7 @@ app.post('/api/calling/webhook',async(req,res)=>{
   const recordingUrl=b.RecordingUrl||b.recording_url||b.recording||null;
   const duration=b.CallDuration||b.duration||b.call_duration||null;
   if(!from){console.log('[Calling] Webhook missing caller number — payload did not match any known field names');return res.status(200).send('<Response></Response>');}
+  if(!to){console.log('[Calling] Webhook without the called number — ignored');return res.status(200).send('<Response></Response>');}
   const toNorm=_normalizeWaNumber(to||'');
   const owner=readOwner();
   let handled=false;
@@ -12970,17 +13208,20 @@ app.post('/api/calling/webhook',async(req,res)=>{
       const cfg=db.callingConfig||{};
       if(!cfg.enabled||!cfg.provider)continue;
       const myNumber=cfg.twilioNumber||cfg.exotelNumber||cfg.myoperatorNumber||cfg.knowlarityNumber||'';
-      if(toNorm&&myNumber&&_normalizeWaNumber(myNumber)!==toNorm)continue;
-      const existingIdx=(db.tickets||[]).findIndex(t=>t.channel==='call'&&t.from===from&&t.status==='open');
+      if(!myNumber||_normalizeWaNumber(myNumber)!==toNorm)continue;
+      // Twilio Voice signs its webhooks; check it. (Exotel, MyOperator and Knowlarity have no standard signature.)
+      if(cfg.provider==='twilio'&&!_twilioSigOk(req,cfg.twilioAuthToken||process.env.TWILIO_AUTH_TOKEN)){console.warn(`[Calling] Rejected a webhook for ${brand.slug}: Twilio signature missing or wrong`);return res.status(403).send('<Response></Response>');}
+      const existingIdx=(db.tickets||[]).findIndex(t=>t.channel==='call'&&t.from===from&&_chanJoinable(t));
       const ticketId=existingIdx>=0?db.tickets[existingIdx].id:generateId('TKT');
       const summary=`Call ${status}${duration?` (${duration}s)`:''}${recordingUrl?` — recording: ${recordingUrl}`:''}`;
       if(existingIdx>=0){
         db.tickets[existingIdx].thread=db.tickets[existingIdx].thread||[];
         db.tickets[existingIdx].thread.push({id:generateId('MSG'),type:'incoming',from,fromName:from,body:summary,timestamp:nowIST(),channel:'call'});
         db.tickets[existingIdx].lastActivity=nowIST();
+        _customerRepliedReopen(db.tickets[existingIdx]);
       }else{
         db.tickets=db.tickets||[];
-        db.tickets.unshift({id:ticketId,subject:`Call: ${status} from ${from}`,body:summary,from,fromName:from,channel:'call',callId,status:'open',priority:'Medium',createdAt:nowIST(),lastActivity:nowIST(),thread:[{id:generateId('MSG'),type:'incoming',from,fromName:from,body:summary,timestamp:nowIST(),channel:'call'}]});
+        db.tickets.unshift({id:ticketId,subject:`Call: ${status} from ${from}`,body:summary,from,fromName:from,channel:'call',callId,status:'open',priority:'Medium',createdAt:nowIST(),createdDate:nowIST(),lastActivity:nowIST(),thread:[{id:generateId('MSG'),type:'incoming',from,fromName:from,body:summary,timestamp:nowIST(),channel:'call'}]});
       }
       writeBrandDB(brand.slug,db);
       handled=true;

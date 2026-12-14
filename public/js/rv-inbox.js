@@ -627,7 +627,10 @@
   async function setField(kind, id, value, selEl) {
     var a = A(), r = kind === 'priority' ? await a.callAsync('updateTicketPriority', id, value) : await a.callAsync('assignTicket', id, value);
     if (!r || r.success === false) { if (selEl && S.ticket) selEl.value = kind === 'priority' ? S.ticket.priority : (S.ticket.assignedTo || ''); fail((r && r.error) || 'That change was not saved.'); return; }
-    w.RV.toast(kind === 'priority' ? 'Priority updated' : 'Assignee updated', 'success'); await reopen(id, true); relist();
+    w.RV.toast(kind === 'priority' ? 'Priority updated' : 'Assignee updated', 'success');
+    // Only refresh the open ticket if it is still the one that was changed (the agent may have moved on).
+    if (S.ticket && S.ticket.id === id) await reopen(id, true);
+    relist();
   }
   async function send() {
     var a = A(), t = S.ticket, ta = document.getElementById('replyText'), btn = document.getElementById('rviSend'); if (!t || !ta || S.fBusy) return;
@@ -635,12 +638,15 @@
     var isNote = noteMode(); S.fBusy = true; busy(true);
     var r = await a.callAsync('replyToTicket', t.id, text, isNote, newKey());
     S.fBusy = false; busy(false);
-    if (r && r.queued) { delete S.drafts[t.id + ':' + S.mode]; ta.value = ''; w.RV.toast('No signal. Saved, and it will send by itself when you are back online.', 'info'); return; }
+    var still = function () { return S.ticket && S.ticket.id === t.id; };
+    if (r && r.queued) { delete S.drafts[t.id + ':' + S.mode]; if (still()) ta.value = ''; w.RV.toast('No signal. Saved, and it will send by itself when you are back online.', 'info'); return; }
     if (!r || !r.success) { fail('Not sent: ' + String((r && r.error) || 'please try again').replace(/[.]+$/, '') + '. Your text is still here.'); return; }
     delete S.drafts[t.id + ':' + S.mode];
     if (!isNote && r.deliveryStatus === 'failed') w.RV.toast('Saved in the ticket, but the email was NOT delivered: ' + String(r.warning || 'it was not accepted').replace(/[.]+$/, '') + '. Press Retry under the message.', 'error');
     else w.RV.toast(isNote ? 'Note added' : 'Reply sent', 'success');
-    await reopen(t.id); relist();
+    // The agent may have opened another ticket while this one was sending: do not jump back to it.
+    if (still()) await reopen(t.id);
+    relist();
   }
   // grey out the send buttons while a request is running so nothing is sent twice
   function busy(on) { document.querySelectorAll('#rviSend, #rvfSendNext').forEach(function (b) { b.disabled = on; b.classList.toggle('is-loading', on); }); }

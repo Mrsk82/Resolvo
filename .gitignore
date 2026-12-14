@@ -16,3 +16,7 @@ data/
 cd
 node
 npx
+
+# Local VPS console helpers (contain a VNC password) - never commit
+vnc_*.js
+vnc_*.bmp
