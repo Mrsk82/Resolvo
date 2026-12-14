@@ -10704,13 +10704,53 @@ const App = {
               '<div style="font-size:11px;color:var(--text-dim);margin-top:2px;">Positive Rate</div>'+
             '</div>'+
           '</div>'+
+          (function(){
+            var cs = csatStats || {}, E = App._esc, html = '';
+            var card = 'background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin-bottom:16px;';
+            var rc = function(r){ return r==null?'var(--text-dim)':r>=80?'var(--low)':r>=60?'var(--accent)':'var(--critical)'; };
+            var tr = cs.trend || [];
+            if (tr.some(function(w){return w.responses;})) {
+              var mx = Math.max.apply(null, tr.map(function(w){return w.responses;})) || 1;
+              html += '<div style="'+card+'"><div style="font-size:13px;font-weight:700;margin-bottom:10px;">Last 8 weeks</div><div style="display:flex;align-items:flex-end;gap:8px;height:90px;">'+
+                tr.map(function(w){
+                  var d = new Date(w.weekStart), lbl = d.toLocaleDateString('en-IN',{day:'numeric',month:'short',timeZone:'Asia/Kolkata'});
+                  var h = w.responses ? Math.max(6, Math.round(w.responses/mx*70)) : 2;
+                  return '<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;" title="Week of '+E(lbl)+': '+w.responses+' responses, '+(w.positiveRate==null?'—':w.positiveRate+'% positive')+'">'+
+                    '<div style="font-size:10px;color:'+rc(w.positiveRate)+';font-weight:700;">'+(w.positiveRate==null?'':w.positiveRate+'%')+'</div>'+
+                    '<div style="width:100%;max-width:34px;height:'+h+'px;background:'+(w.responses?rc(w.positiveRate):'var(--border)')+';border-radius:4px 4px 0 0;"></div>'+
+                    '<div style="font-size:10px;color:var(--text-dim);white-space:nowrap;">'+E(lbl)+'</div></div>';
+                }).join('')+'</div></div>';
+            }
+            var ag = cs.byAgent || [];
+            if (ag.length) {
+              html += '<div style="'+card+'"><div style="font-size:13px;font-weight:700;margin-bottom:8px;">By agent</div><table style="width:100%;border-collapse:collapse;font-size:12px;">'+
+                '<tr style="color:var(--text-dim);text-align:left;"><th style="padding:5px 4px;font-weight:600;">Agent</th><th style="padding:5px 4px;font-weight:600;">Responses</th><th style="padding:5px 4px;font-weight:600;">👍</th><th style="padding:5px 4px;font-weight:600;">👎</th><th style="padding:5px 4px;font-weight:600;">Positive</th></tr>'+
+                ag.map(function(a){ return '<tr style="border-top:1px solid var(--border);"><td style="padding:6px 4px;">'+E(a.name)+'</td><td style="padding:6px 4px;">'+a.responses+'</td><td style="padding:6px 4px;">'+a.positive+'</td><td style="padding:6px 4px;">'+a.negative+'</td><td style="padding:6px 4px;font-weight:700;color:'+rc(a.positiveRate)+';">'+(a.positiveRate==null?'—':a.positiveRate+'%')+'</td></tr>'; }).join('')+
+                '</table></div>';
+            }
+            var rf = cs.recentFeedback || [];
+            if (rf.length) {
+              html += '<div style="'+card+'"><div style="font-size:13px;font-weight:700;margin-bottom:8px;">Recent feedback</div>'+
+                rf.map(function(f){
+                  return '<div style="display:flex;gap:10px;padding:8px 0;border-top:1px solid var(--border);align-items:flex-start;">'+
+                    '<div style="font-size:16px;">'+(f.rating==='yes'?'👍':'👎')+'</div>'+
+                    '<div style="flex:1;min-width:0;"><div style="font-size:12px;"><a href="#" onclick="App.navigate(\'ticket-detail\',{id:\''+App._jsq(f.ticketId)+'\'});return false;" style="color:var(--accent);font-weight:600;">'+E(f.ticketId)+'</a> · '+E(f.subject||'')+'</div>'+
+                    (f.comment?'<div style="font-size:12px;color:var(--text-secondary);margin-top:3px;white-space:pre-wrap;">“'+E(f.comment)+'”</div>':'')+
+                    '<div style="font-size:11px;color:var(--text-dim);margin-top:2px;">'+E(f.customerName||f.customerEmail||'Customer')+(f.agent?' · agent '+E(f.agent):'')+(f.at?' · '+E(new Date(f.at).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})):'')+'</div></div></div>';
+                }).join('')+'</div>';
+            }
+            if (!html) html = '<div style="'+card+'font-size:12px;color:var(--text-dim);">No ratings yet. Results by agent, a weekly trend and customer comments will show here once customers reply to surveys.</div>';
+            return html;
+          })()+
           App._sSection('Survey Trigger',[
             App._sRow('Auto-send on Resolve','Send CSAT email when a ticket is marked Resolved',
               '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="csat_enabled" '+(cc.enabled!==false?'checked':'')+' style="width:16px;height:16px;"><span style="font-size:12px;color:var(--text-secondary);">'+(cc.enabled!==false?'Enabled':'Disabled')+'</span></label>'),
             App._sRow('Send Delay','Wait before sending (avoids surveys on tickets that get re-opened)',
               '<select id="csat_delay" class="filter-select" style="font-size:12px;">'+
-                ['0','15','30','60'].map(function(v){return '<option value="'+v+'"'+(String(cc.delayMinutes||0)===v?' selected':'')+'>'+({0:'Immediately',15:'After 15 min',30:'After 30 min',60:'After 1 hour'}[v])+'</option>';}).join('')+
+                ['0','15','30','60','240','1440'].map(function(v){return '<option value="'+v+'"'+(String(cc.delayMinutes||0)===v?' selected':'')+'>'+({0:'Immediately',15:'After 15 min',30:'After 30 min',60:'After 1 hour',240:'After 4 hours',1440:'After 1 day'}[v])+'</option>';}).join('')+
               '</select>'),
+            App._sRow('Alert on 👎','Email the assigned agent (or an admin) when a customer says the reply did not help',
+              '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="csat_alert_neg" '+(cc.alertOnNegative!==false?'checked':'')+' style="width:16px;height:16px;"><span style="font-size:12px;color:var(--text-secondary);">Alert</span></label>'),
             App._sRow('Skip Automated Senders','Don\'t send to noreply@, mailer-daemon@ etc.',
               '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="csat_skip_auto" '+(cc.skipAutomated!==false?'checked':'')+' style="width:16px;height:16px;"><span style="font-size:12px;color:var(--text-secondary);">Skip</span></label>'),
           ])+
@@ -11432,20 +11472,25 @@ const App = {
         var kbCats = await self.callAsync('getKBCategories');
         var articles = (kbr&&kbr.articles)||[];
         var cats = (kbCats&&kbCats.categories)||[];
+        var kbBase = location.origin+'/kb/'+encodeURIComponent((self.currentUser&&self.currentUser.brandSlug)||'');
+        var kbPub = articles.filter(function(a){ return a.published!==false && a.published!=='false'; }).length;
+        var kbKebab = function(s){ return String(s||'').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,60); };
         content =
-          '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">'+
+          '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;gap:12px;flex-wrap:wrap;">'+
             '<div><h3 style="margin:0;font-size:16px;font-weight:800;">📖 Knowledge Base</h3>'+
-            '<p style="margin:3px 0 0;font-size:12px;color:var(--text-dim);">Public at: <code style="color:var(--accent);">'+location.origin+'/kb/'+((self.currentUser&&self.currentUser.brandSlug)||'your-brand')+'</code></p></div>'+
-            '<button onclick="App._showKBArticleEditor(null)" class="btn-primary" style="font-size:12px;padding:7px 16px;">+ New Article</button>'+
+            '<p style="margin:3px 0 0;font-size:12px;color:var(--text-dim);">Your public help centre: <a href="'+App._esc(kbBase)+'" target="_blank" rel="noopener" style="color:var(--accent);">'+App._esc(kbBase)+'</a> · '+kbPub+' published. Customers also see matching articles while writing a ticket in the portal.</p></div>'+
+            '<div style="display:flex;gap:8px;"><a href="'+App._esc(kbBase)+'" target="_blank" rel="noopener" class="btn-secondary" style="font-size:12px;padding:7px 14px;text-decoration:none;">Open help centre ↗</a>'+
+            '<button onclick="App._showKBArticleEditor(null)" class="btn-primary" style="font-size:12px;padding:7px 16px;">+ New Article</button></div>'+
           '</div>'+
           (articles.length===0?'<div style="background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:28px;text-align:center;color:var(--text-dim);">No articles yet. Create your first FAQ article.</div>':
           '<div style="display:flex;flex-direction:column;gap:8px;">'+
             articles.map(function(a){
               return '<div style="background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:12px 16px;display:flex;align-items:center;gap:12px;">'+
                 '<div style="flex:1;"><div style="font-size:13px;font-weight:700;color:var(--text-primary);">'+App._esc(a.title)+'</div>'+
-                '<div style="font-size:11px;color:var(--text-dim);margin-top:2px;">👁 '+a.views+' views · '+(a.published?'<span style="color:var(--low);">Published</span>':'<span style="color:var(--medium);">Draft</span>')+'</div></div>'+
-                '<button onclick="App._showKBArticleEditor(\''+a.id+'\')" class="btn-secondary btn-sm">Edit</button>'+
-                '<button onclick="App.callAsync(\'deleteKBArticle\',\''+a.id+'\').then(()=>App.renderUnifiedSettings(\'knowledge-base\'))" class="btn-danger btn-sm">Delete</button>'+
+                '<div style="font-size:11px;color:var(--text-dim);margin-top:2px;">'+App._esc(a.category||'General')+' · 👁 '+(a.views||0)+' views · 👍 '+(a.helpfulYes||0)+' · 👎 '+(a.helpfulNo||0)+' · '+(a.published!==false&&a.published!=='false'?'<span style="color:var(--low);">Published</span>':'<span style="color:var(--medium);">Draft</span>')+'</div></div>'+
+                (a.published!==false&&a.published!=='false'?'<a href="'+App._esc(kbBase+'/a/'+encodeURIComponent(a.id)+(kbKebab(a.title)?'-'+kbKebab(a.title):''))+'" target="_blank" rel="noopener" class="btn-secondary btn-sm" style="text-decoration:none;">View ↗</a>':'')+
+                '<button onclick="App._showKBArticleEditor(\''+App._jsq(a.id)+'\')" class="btn-secondary btn-sm">Edit</button>'+
+                '<button onclick="if(confirm(\'Delete this article?\'))App.callAsync(\'deleteKBArticle\',\''+App._jsq(a.id)+'\').then(()=>App.renderUnifiedSettings(\'knowledge-base\'))" class="btn-danger btn-sm">Delete</button>'+
               '</div>';
             }).join('')+
           '</div>');
@@ -12121,6 +12166,7 @@ const App = {
       enabled: document.getElementById('csat_enabled')?.checked !== false,
       delayMinutes: parseInt(document.getElementById('csat_delay')?.value||0),
       skipAutomated: document.getElementById('csat_skip_auto')?.checked !== false,
+      alertOnNegative: document.getElementById('csat_alert_neg')?.checked !== false,
       subject: document.getElementById('csat_subject')?.value?.trim()||'How did we do? — Quick feedback',
       message: document.getElementById('csat_message')?.value?.trim()||'Hi! Your support request has been resolved. Was our response helpful?',
       fromName: document.getElementById('csat_from_name')?.value?.trim()||'Support Team',
@@ -13213,7 +13259,8 @@ const App = {
       '<div class="modal-header"><span class="modal-title">📖 '+(id?'Edit':'New')+' Article</span><button class="modal-close" onclick="this.closest(\'.modal-overlay\').remove()">×</button></div>'+
       '<div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">'+
         '<div><label class="form-label">Title *</label><input id="kb_title" class="form-input" value="'+App._esc(existing?.title||'')+'"></div>'+
-        '<div><label class="form-label">Content *</label><textarea id="kb_content" class="form-textarea" style="min-height:160px;">'+App._esc(existing?.content||'')+'</textarea></div>'+
+        '<div><label class="form-label">Content *</label><textarea id="kb_content" class="form-textarea" style="min-height:200px;font-family:var(--font-mono);font-size:12px;">'+App._esc(existing?.content||existing?.body||'')+'</textarea>'+
+        '<div style="font-size:11px;color:var(--text-dim);margin-top:4px;">Formatting: <code>## Heading</code> · <code>- list item</code> · <code>1. step</code> · <code>**bold**</code> · <code>`code`</code> · <code>[link text](https://…)</code>. A blank line starts a new paragraph.</div></div>'+
         '<div style="display:flex;gap:12px;"><div style="flex:1;"><label class="form-label">Category</label><input id="kb_cat" class="form-input" value="'+App._esc(existing?.category||'')+'" placeholder="e.g. Getting Started"></div>'+
         '<div><label class="form-label">Status</label><select id="kb_pub" class="form-select"><option value="true" '+(existing?.published!==false?'selected':'')+'>Published</option><option value="false" '+(existing?.published===false?'selected':'')+'>Draft</option></select></div></div>'+
       '</div>'+
@@ -15954,7 +16001,7 @@ const App = {
                     '<div style="font-size:11px;color:var(--text-dim);">'+(f.customerName?App._esc(f.customerName)+' · ':'')+App._esc(f.customerEmail||'')+'</div></td>'+
                   '<td style="padding:10px 0;text-align:right;white-space:nowrap;">'+
                     '<span style="font-size:11px;font-weight:700;padding:2px 8px;border-radius:5px;background:'+(isYes?'var(--low)':'var(--critical)')+'18;color:'+(isYes?'var(--low)':'var(--critical)')+';">'+(isYes?'Positive':'Negative')+'</span>'+
-                    (f.ticketId?'<span onclick="App.navigate(\'ticket-detail\',{id:\''+f.ticketId+'\'})" style="font-size:11px;color:var(--accent);cursor:pointer;margin-left:8px;">'+f.ticketId+'</span>':'')+
+                    (f.ticketId?'<span onclick="App.navigate(\'ticket-detail\',{id:\''+App._jsq(f.ticketId)+'\'})" style="font-size:11px;color:var(--accent);cursor:pointer;margin-left:8px;">'+App._esc(f.ticketId)+'</span>':'')+
                   '</td>'+
                 '</tr>';
               }).join('')+

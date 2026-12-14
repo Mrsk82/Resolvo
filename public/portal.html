@@ -186,7 +186,8 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 
     <!-- NEW TICKET FORM -->
     <div class="ticket-form-card" id="newTicketForm">
       <div class="ticket-form-title">Submit a new support request</div>
-      <div class="fg"><label>Subject *</label><input id="nt_subject" placeholder="Brief description of your issue"></div>
+      <div class="fg"><label>Subject *</label><input id="nt_subject" placeholder="Brief description of your issue" autocomplete="off"></div>
+      <div id="nt_kb" style="display:none;margin:-4px 0 12px;padding:12px 14px;background:#f8fafc;border:1px solid #e5e7eb;border-radius:10px;font-size:13px;"></div>
       <div class="fg"><label>Message *</label><textarea id="nt_body" rows="4" style="resize:vertical;" placeholder="Describe your issue in detail…"></textarea></div>
       <div class="fg"><label>Priority</label>
         <select id="nt_priority">
@@ -237,6 +238,30 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 
 var SLUG=window.location.pathname.split('/')[2]||'';
 var portalToken=localStorage.getItem('portal_token_'+SLUG);
 var userEmail=localStorage.getItem('portal_email_'+SLUG);
+
+// While the customer types a subject, show help-centre articles that may already answer it (only if the workspace
+// has a help centre with published articles; otherwise nothing is shown).
+(function(){
+  var inp=document.getElementById('nt_subject'),box=document.getElementById('nt_kb'),timer=null,last='';
+  if(!inp||!box)return;
+  function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+  inp.addEventListener('input',function(){
+    clearTimeout(timer);
+    timer=setTimeout(function(){
+      var q=inp.value.trim();if(q===last)return;last=q;
+      if(q.length<4){box.style.display='none';return;}
+      fetch('/api/kb/'+encodeURIComponent(SLUG)+'/suggest?q='+encodeURIComponent(q)).then(function(r){return r.json();}).then(function(d){
+        if(inp.value.trim()!==q)return;
+        var list=(d&&d.articles)||[];
+        if(!list.length){box.style.display='none';return;}
+        box.innerHTML='<div style="font-weight:700;margin-bottom:6px;">These articles may answer your question:</div>'+list.map(function(a){
+          return '<div style="margin:6px 0;"><a href="'+esc(a.url)+'" target="_blank" rel="noopener" style="font-weight:600;">'+esc(a.title)+'</a><div style="color:#6b7280;">'+esc(a.excerpt)+'</div></div>';
+        }).join('');
+        box.style.display='block';
+      }).catch(function(){});
+    },400);
+  });
+})();
 
 // Load brand info
 fetch('/portal/'+SLUG+'/auth').then(function(r){return r.json();}).then(function(d){

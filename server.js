@@ -3100,19 +3100,16 @@ app.post('/api/call',async(req,res)=>{
       // Send 1-click CSAT — fires on statuses with triggersCsat=true (respects csatConfig)
       const csatCfg=rDB().csatConfig||{enabled:true,delayMinutes:0,skipAutomated:true,subject:'How did we do? — Quick feedback',message:'Hi! Your support request has been resolved. Was our response helpful?',fromName:'Support Team'};
       const isAutomatedSender=/^(mailer-daemon|postmaster|noreply|no-reply|donotreply|bounce|daemon|system|notification|alert|automated|newsletter|unsubscribe)@/i.test(ticket.from||'');
-      if(sCfg.triggersCsat&&ticket.from&&!ticket.csatSent&&csatCfg.enabled!==false&&!(csatCfg.skipAutomated!==false&&isAutomatedSender)){
-        const brand=(readOwner().brands||[]).find(b=>b.slug===slug)||{};
-        const brandName=brand.name||'Support';const brandColor=brand.accentColor||'#10B981';
-        const csatToken=Buffer.from(JSON.stringify({ticketId,slug,email:ticket.from,ts:Date.now()})).toString('base64url');
-        const csatUrl=`${BASE_URL}/csat-ticket?token=${csatToken}`;
-        db.tickets[idx].csatToken=csatToken;db.tickets[idx].csatSent=true;
+      if(sCfg.triggersCsat&&ticket.from&&!ticket.csatSent&&!ticket.csatDueAt&&!ticket.imported&&csatCfg.enabled!==false&&!(csatCfg.skipAutomated!==false&&isAutomatedSender)){
+        // The survey waits in the ticket (csatDueAt) and the CSAT job sends it: a delay now survives a restart, and a
+        // ticket reopened before the delay is up gets no survey. With no delay it goes out at once.
+        // The token is random (it used to be readable base64 of the ticket data).
+        const csatToken=require('crypto').randomBytes(24).toString('base64url');
+        const delayMs=Math.max(0,Math.min(1440,parseInt(csatCfg.delayMinutes,10)||0))*60000;
+        db.tickets[idx].csatToken=csatToken;
+        db.tickets[idx].csatDueAt=new Date(Date.now()+delayMs).toISOString();
         writeBrandDB(slug,db);
-        const sendCSAT=()=>sendBrandEmail(slug,ticket.from,csatCfg.subject||`How did we do? — ${brandName}`,
-          `<!DOCTYPE html><html><body style="margin:0;background:#f0f2f5;font-family:Arial,sans-serif;padding:24px 16px;"><div style="max-width:480px;margin:0 auto;background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 4px 20px rgba(0,0,0,.08);"><div style="background:${brandColor};padding:20px 24px;text-align:center;"><div style="font-size:32px;margin-bottom:6px;">✅</div><h2 style="margin:0;color:#fff;font-size:18px;">Issue Resolved</h2></div><div style="padding:28px;text-align:center;"><p style="color:#374151;font-size:14px;margin:0 0 20px;">${csatCfg.message||'Hi! Your support request has been resolved. Was our response helpful?'}</p><div style="display:flex;gap:12px;justify-content:center;margin:0 0 20px;"><a href="${csatUrl}&rating=yes" style="background:#10B981;color:#fff;padding:12px 32px;border-radius:8px;text-decoration:none;font-weight:700;font-size:15px;">👍 Yes</a><a href="${csatUrl}&rating=no" style="background:#EF4444;color:#fff;padding:12px 32px;border-radius:8px;text-decoration:none;font-weight:700;font-size:15px;">👎 No</a></div><p style="color:#9ca3af;font-size:12px;margin:0;">Ref: ${ticketId}</p></div></div></body></html>`,
-          `Your ticket ${ticketId} has been resolved. Was this helpful? Reply YES or NO.`
-        ).catch(()=>{});
-        const delayMs=(csatCfg.delayMinutes||0)*60000;
-        if(delayMs>0){setTimeout(sendCSAT,delayMs);}else{sendCSAT();}
+        if(!delayMs)_sendCsatSurvey(slug,ticketId).catch(e=>console.error('[CSAT] send failed:',e.message));
       }
       // Notify watchers — use brand email
       const brand2=(readOwner().brands||[]).find(b=>b.slug===slug)||{};
@@ -3422,21 +3419,9 @@ app.post('/api/call',async(req,res)=>{
       return{success:true,surveyToken,surveyUrl};
     },
     getCSATResults:()=>{
-      const db=rDB();const tickets=db.tickets||[];
-      // csatSent was not persisted before the bug-fix, so treat any ticket with csatToken OR csatRating as "sent"
-      const sent=tickets.filter(t=>t.csatSent||t.csatToken||t.csatRating);
-      const responded=tickets.filter(t=>t.csatRating==='yes'||t.csatRating==='no');
-      const positive=responded.filter(t=>t.csatRating==='yes');
-      const negative=responded.filter(t=>t.csatRating==='no');
-      const positiveRate=responded.length>0?Math.round(positive.length/responded.length*100):null;
-      const responseRate=sent.length>0?Math.round(responded.length/sent.length*100):0;
-      const recent=responded.slice().sort((a,b)=>new Date(b.csatAt||b.resolvedDate||0)-new Date(a.csatAt||a.resolvedDate||0)).slice(0,10);
-      return{success:true,
-        total:sent.length,responded:responded.length,
-        positive:positive.length,negative:negative.length,
-        positiveRate,responseRate,
-        recentFeedback:recent.map(t=>({ticketId:t.id,subject:t.subject,customerEmail:t.from,customerName:t.fromName,rating:t.csatRating,at:t.csatAt}))
-      };
+      // Totals plus per-agent results, an 8-week trend and recent comments (lib/csat.js). Same field names as before.
+      const db=rDB();
+      return{success:true,...Csat.stats(db.tickets||[],db.users||[],Date.now())};
     },
 
     // 8. SMART REPLY DRAFTS (via Gemini)
@@ -3504,7 +3489,8 @@ app.post('/api/call',async(req,res)=>{
       if(!ticket)return{success:false,error:'Not found'};
       const apiKey=getBrandGeminiKey(db);
       if(!apiKey)return{success:false,error:'Add Gemini API key in Settings → Integrations'};
-      const articles=(db.knowledgeBase||[]).filter(a=>a.status==='published').map(a=>({id:a.id,title:a.title,excerpt:(a.body||'').substring(0,150)}));
+      // Articles are saved as {published:true, content}; this looked for {status:'published', body} and so never found any.
+      const articles=HelpCentre.publishedArticles(db).map(a=>({id:a.id,title:a.title,excerpt:HelpCentre.bodyOf(a).substring(0,150)}));
       if(!articles.length)return{success:true,suggestions:[],message:'No published KB articles yet'};
       const prompt=`A customer submitted a support ticket. Find the most relevant knowledge base articles that could help resolve it. Respond ONLY with JSON.\n\nTicket subject: ${ticket.subject}\nTicket body: ${((ticket.thread||[])[0]?.body||ticket.body||'').substring(0,400)}\n\nAvailable articles:\n${JSON.stringify(articles.slice(0,30))}\n\nJSON: {"suggestions":[{"id":"...","title":"...","relevance":"high|medium","reason":"one sentence why this article helps"}]}  — return top 3 max, only genuinely relevant ones.`;
       try{
@@ -4683,7 +4669,11 @@ app.post('/api/call',async(req,res)=>{
       wDB(db);return{success:true};
     },
     getCSATConfig:()=>{const db=rDB();return{success:true,config:db.csatConfig||{enabled:true,delayMinutes:0,skipAutomated:true,subject:'How did we do? — Quick feedback',message:'Hi! Your support request has been resolved. Was our response helpful?',fromName:'Support Team'}};},
-    saveCSATConfig:(config)=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};const db=rDB();db.csatConfig=config;wDB(db);return{success:true};},
+    saveCSATConfig:(config)=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};config=config||{};
+      // Only known fields, with sane limits (the message and subject go into customer emails).
+      const c={enabled:config.enabled!==false,delayMinutes:Math.max(0,Math.min(1440,parseInt(config.delayMinutes,10)||0)),skipAutomated:config.skipAutomated!==false,alertOnNegative:config.alertOnNegative!==false,
+        subject:String(config.subject||'How did we do? — Quick feedback').slice(0,150),message:String(config.message||'Hi! Your support request has been resolved. Was our response helpful?').slice(0,600),fromName:String(config.fromName||'Support Team').slice(0,80)};
+      const db=rDB();db.csatConfig=c;wDB(db);return{success:true};},
     // ── NPS (relationship) surveys — periodic, distinct from post-resolution CSAT ──
     getNPSConfig:()=>{const db=rDB();return{success:true,config:db.npsConfig||{enabled:false,intervalDays:90,subject:'Quick question about your experience',message:'On a scale of 0-10, how likely are you to recommend us to a friend or colleague?',fromName:'Support Team'}};},
     saveNPSConfig:(config)=>{if(su.role!=='Admin')return{success:false,error:'Admin only'};const db=rDB();db.npsConfig=config;wDB(db);return{success:true};},
@@ -6984,30 +6974,83 @@ app.get('/csat',(req,res)=>{
 });
 
 // 1-click CSAT for support tickets (different from issue CSAT surveys)
+// ── After-resolve CSAT (👍/👎 + optional comment) ─────────────────────────────────────────────────────────────
+// Links carry ?s=<workspace>&id=<ticket>&token=<random>. Older emails carry only a token that is base64 JSON of
+// {ticketId,slug}; those links keep working. A link is valid only if its token is exactly the one stored on the ticket.
+const Csat=require('./lib/csat');
+function _csatFind(q){
+  let slug=q.s,ticketId=q.id;const token=String(q.token||'');
+  if(!token)return null;
+  if(!slug||!ticketId){try{const p=JSON.parse(Buffer.from(token,'base64url').toString('utf8'));slug=p.slug;ticketId=p.ticketId;}catch(e){return null;}}
+  try{_assertSlug(slug);}catch(e){return null;}
+  const brand=(readOwner().brands||[]).find(b=>b.slug===slug);
+  if(!brand||brand.status!=='active')return null;
+  const db=readBrandDB(slug);const idx=(db.tickets||[]).findIndex(t=>t.id===ticketId);
+  if(idx<0||!db.tickets[idx].csatToken||!_safeEq(db.tickets[idx].csatToken,token))return null;
+  return{slug,brand,db,idx,ticket:db.tickets[idx],token};
+}
+// Sends the survey email for one ticket (now, or when the CSAT job finds it due). Marks it sent first, so two
+// runs never email twice.
+async function _sendCsatSurvey(slug,ticketId){
+  const db=readBrandDB(slug);const t=(db.tickets||[]).find(x=>x.id===ticketId);
+  if(!t||t.csatSent||!t.csatToken||!t.from)return false;
+  t.csatSent=true;t.csatSentAt=nowIST();writeBrandDB(slug,db);
+  const brand=(readOwner().brands||[]).find(b=>b.slug===slug)||{};
+  const cfg=db.csatConfig||{};
+  const url=`${BASE_URL}/csat-ticket?s=${encodeURIComponent(slug)}&id=${encodeURIComponent(t.id)}&token=${encodeURIComponent(t.csatToken)}`;
+  await sendBrandEmail(slug,t.from,cfg.subject||`How did we do? — ${brand.name||'Support'}`,
+    Csat.surveyEmailHtml({url,ticketId:t.id,message:cfg.message,accentColor:brand.accentColor}),
+    `Your ticket ${t.id} has been resolved. Was our help useful? Yes: ${url}&rating=yes  No: ${url}&rating=no`);
+  return true;
+}
+// Due surveys go out; surveys for tickets reopened during the delay are cancelled. Every 2 minutes.
+setInterval(async()=>{
+  let owner;try{owner=readOwner();}catch(e){return;}
+  for(const brand of(owner.brands||[]).filter(b=>b.status==='active')){
+    try{
+      const db=readBrandDB(brand.slug);
+      if(!(db.tickets||[]).some(t=>t&&t.csatDueAt&&!t.csatSent))continue;
+      const terminal=new Set((db.statusConfig||[]).filter(s=>s&&(s.isTerminal||s.triggersCsat)).map(s=>String(s.id).toLowerCase()));
+      const{due,cancel}=Csat.dueSurveys(db.tickets,Date.now(),terminal);
+      if(cancel.length){for(const t of cancel){delete t.csatDueAt;delete t.csatToken;}writeBrandDB(brand.slug,db);}
+      for(const t of due){try{await _sendCsatSurvey(brand.slug,t.id);}catch(e){console.error('[CSAT] send failed:',brand.slug,t.id,e.message);}}
+    }catch(e){console.error('[CSAT job]',brand.slug,e.message);}
+  }
+},120000).unref();
+
 app.get('/csat-ticket',(req,res)=>{
-  const{token,rating}=req.query;
-  if(!token)return res.send('<html><body><p>Invalid link.</p></body></html>');
-  try{
-    const payload=JSON.parse(Buffer.from(token,'base64url').toString('utf8'));
-    const{ticketId,slug}=payload;
-    if(!(readOwner().brands||[]).some(b=>b.slug===slug))return res.send('<html><body><p>Invalid link.</p></body></html>');
-    const db=readBrandDB(slug);
-    const idx=(db.tickets||[]).findIndex(t=>t.id===ticketId);
-    if(idx===-1)return res.send('<html><body><p>Ticket not found.</p></body></html>');
-    // The link is only valid if it is exactly the token we issued for this ticket (stops forged links).
-    if(!_safeEq(db.tickets[idx].csatToken,token))return res.send('<html><body><p>Invalid link.</p></body></html>');
-    if(rating&&!db.tickets[idx].csatRating){
-      db.tickets[idx].csatScore=rating==='yes'?100:0;
-      db.tickets[idx].csatRating=rating;
-      db.tickets[idx].csatAt=nowIST();
-      db.tickets[idx].timeline=db.tickets[idx].timeline||[];
-      db.tickets[idx].timeline.push({event:'csat_received',by:'customer',byName:db.tickets[idx].fromName||'Customer',at:nowIST(),detail:`Rating: ${rating}`});
-      writeBrandDB(slug,db);
+  const f=_csatFind(req.query);
+  if(!f)return res.send(Csat.pageMessage({emoji:'🔗',heading:'This link is not valid',text:'It may be old or incomplete. You can reply to our email instead.'}));
+  // Nothing is recorded here: mail scanners open links too. The page records the vote from the browser.
+  res.send(Csat.pageFeedback({brandName:f.brand.name,accentColor:f.brand.accentColor,token:f.token,rating:String(req.query.rating||''),ticket:f.ticket})
+    // keep s and id on the form so the POST finds the ticket for new-style links
+    .replace('<input type="hidden" name="token"',`<input type="hidden" name="s" value="${_escHtml(f.slug)}"><input type="hidden" name="id" value="${_escHtml(f.ticket.id)}"><input type="hidden" name="token"`));
+});
+const _csatHits=new Map();
+app.post('/csat-ticket',async(req,res)=>{
+  const wantsJson=req.body&&req.body.js==='1';
+  const reply=(ok,html)=>wantsJson?res.json({ok}):res.send(html);
+  if(_rateLimited(_csatHits,_clientIp(req),60,3600000))return reply(false,Csat.pageMessage({emoji:'⏳',heading:'Too many tries',text:'Please try again later.'}));
+  const f=_csatFind(req.body||{});
+  if(!f)return reply(false,Csat.pageMessage({emoji:'🔗',heading:'This link is not valid'}));
+  const t=f.ticket,prevRating=t.csatRating;
+  const r=Csat.applyResponse(t,{rating:req.body.rating||null,comment:req.body.comment},Date.now(),nowIST());
+  if(!r.ok)return reply(false,Csat.pageMessage({emoji:'✅',heading:r.error==='closed'?'Feedback is closed for this ticket':'Please choose Yes or No',ticketId:t.id,brandName:f.brand.name}));
+  if(r.first||r.changed||r.commented){
+    t.timeline=t.timeline||[];
+    if(r.first||r.changed)t.timeline.push({event:'csat_received',by:'customer',byName:t.fromName||'Customer',at:nowIST(),detail:`Rating: ${t.csatRating==='yes'?'👍 yes':'👎 no'}${r.changed?' (changed)':''}`});
+    if(r.commented)t.timeline.push({event:'csat_comment',by:'customer',byName:t.fromName||'Customer',at:nowIST(),detail:t.csatComment.slice(0,300)});
+    writeBrandDB(f.slug,f.db);
+    // 👎 (new, or a comment on a 👎): tell the agent, so a bad experience gets a human follow-up quickly.
+    const cfg=f.db.csatConfig||{};
+    if(t.csatRating==='no'&&cfg.alertOnNegative!==false&&(r.first||(r.changed&&prevRating!=='no')||r.commented)){
+      const to=t.assignedTo||((f.db.users||[]).find(u=>u.active&&u.role==='Admin')||{}).email;
+      if(to)sendBrandEmail(f.slug,to,`👎 Unhappy customer on ${t.id}`,
+        `<div style="font-family:Arial,sans-serif;max-width:520px"><p><b>${_escHtml(t.fromName||t.from||'A customer')}</b> said our help on <b>${_escHtml(t.id)}</b> (${_escHtml(String(t.subject||'').slice(0,120))}) was <b>not</b> useful.</p>${t.csatComment?`<blockquote style="border-left:3px solid #ef4444;margin:0;padding:6px 12px;color:#374151">${_escHtml(t.csatComment)}</blockquote>`:''}<p><a href="${BASE_URL}/?open=${encodeURIComponent(t.id)}">Open the ticket</a> and follow up with them.</p></div>`,
+        `Unhappy customer on ${t.id}${t.csatComment?': '+t.csatComment:''}`).catch(()=>{});
     }
-    const isYes=db.tickets[idx].csatRating==='yes';
-    const alreadyDone=!!db.tickets[idx].csatRating&&!rating;
-    return res.send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Feedback</title></head><body style="margin:0;background:#f0f2f5;font-family:Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;"><div style="max-width:400px;text-align:center;background:#fff;border-radius:16px;padding:40px;box-shadow:0 4px 24px rgba(0,0,0,.08);"><div style="font-size:52px;margin-bottom:16px;">${alreadyDone?'✅':isYes?'🎉':'😔'}</div><h2 style="margin:0 0 10px;font-size:22px;font-weight:800;color:#111827;">${alreadyDone?'Already recorded!':isYes?'Thanks for the thumbs up!':'Sorry to hear that!'}</h2><p style="color:#6b7280;font-size:14px;margin:10px 0 0;">${alreadyDone?'Your feedback was already recorded.':isYes?'We\'re glad we could help you.':'We\'ll work hard to do better.'}</p><p style="color:#9ca3af;font-size:12px;margin:24px 0 0;">Ref: ${_escHtml(ticketId)} · Powered by Resolvo</p></div></body></html>`);
-  }catch(e){return res.send('<html><body><p>Invalid link.</p></body></html>');}
+  }
+  return reply(true,Csat.pageMessage({emoji:t.csatRating==='yes'?'🎉':'🙏',heading:'Thanks for your feedback!',text:t.csatRating==='no'?'We are sorry. Someone from the team will look at this.':'We are glad we could help.',ticketId:t.id,brandName:f.brand.name,accentColor:f.brand.accentColor}));
 });
 
 // Relationship NPS survey response (0-10 scale) — separate from post-resolution CSAT
@@ -7371,6 +7414,74 @@ app.get('/use-cases',(req,res)=>res.sendFile(path.join(__dirname,'public','use-c
 app.get('/learn',(req,res)=>res.sendFile(path.join(__dirname,'public','learn.html')));
 
 // ── PUBLIC ROADMAP (/roadmap/:slug) ────────────────────────────────────────
+// ── Public help centre: /kb/<workspace> ───────────────────────────────────────────────────────────────────────────
+// The Knowledge Base settings page has always said "Public at /kb/<workspace>", but there was no such page. Only
+// published articles are shown; the workspace must be active and have the Knowledge Base on its plan.
+const HelpCentre=require('./lib/help-centre');
+function _kbCtx(req,res){
+  const slug=String(req.params.slug||'');
+  try{_assertSlug(slug);}catch(e){res.status(404).send('Not found');return null;}
+  const brand=(readOwner().brands||[]).find(b=>b.slug===slug);
+  if(!brand||brand.status!=='active'){res.status(404).send('Not found');return null;}
+  const db=readBrandDB(slug);
+  const flags=resolveFeatureFlags(brand,db.featureFlags||{});
+  if(!flags.KNOWLEDGE_BASE_ENABLED){res.status(404).send(HelpCentre.renderNotFound({brand,slug}));return null;}
+  let contactUrl=null;try{if(isPortalEnabled(slug))contactUrl='/portal/'+encodeURIComponent(slug);}catch(e){}
+  return{slug,brand,db,articles:HelpCentre.publishedArticles(db),contactUrl};
+}
+const _kbViewSeen=new Set();setInterval(()=>_kbViewSeen.clear(),24*3600000).unref();   // one view per address per article per day
+const _kbFbHits=new Map(),_kbFbSeen=new Set();setInterval(()=>_kbFbSeen.clear(),24*3600000).unref();
+app.get('/kb/:slug',(req,res)=>{
+  const c=_kbCtx(req,res);if(!c)return;
+  res.set('Cache-Control','public, max-age=60').send(HelpCentre.renderHome(c));
+});
+app.get('/kb/:slug/search',(req,res)=>{
+  const c=_kbCtx(req,res);if(!c)return;
+  const q=String(req.query.q||'').slice(0,200);
+  res.send(HelpCentre.renderSearch({...c,q,results:HelpCentre.searchArticles(c.articles,q,20)}));
+});
+app.get('/kb/:slug/c/:cat',(req,res)=>{
+  const c=_kbCtx(req,res);if(!c)return;
+  const html=HelpCentre.renderCategory({...c,catSlug:String(req.params.cat||'')});
+  if(!html)return res.status(404).send(HelpCentre.renderNotFound(c));
+  res.set('Cache-Control','public, max-age=60').send(html);
+});
+app.get('/kb/:slug/a/:path',(req,res)=>{
+  const c=_kbCtx(req,res);if(!c)return;
+  const a=HelpCentre.idFromPath(req.params.path,c.articles);
+  if(!a)return res.status(404).send(HelpCentre.renderNotFound(c));
+  // An old or renamed link goes to the current address
+  const want=HelpCentre.articlePath(a);
+  if(req.params.path!==want&&decodeURIComponent(req.params.path)!==decodeURIComponent(want))return res.redirect(301,'/kb/'+encodeURIComponent(c.slug)+'/a/'+want);
+  const seenKey=c.slug+'|'+a.id+'|'+_clientIp(req);
+  if(!_kbViewSeen.has(seenKey)){_kbViewSeen.add(seenKey);try{const d=readBrandDB(c.slug);const x=(d.knowledgeBase||[]).find(k=>k.id===a.id);if(x){x.views=(x.views||0)+1;writeBrandDB(c.slug,d);}}catch(e){}}
+  res.send(HelpCentre.renderArticle({...c,article:a,related:HelpCentre.relatedArticles(c.articles,a),canonical:String(BASE_URL||'').replace(/\/$/,'')+'/kb/'+encodeURIComponent(c.slug)+'/a/'+want}));
+});
+app.post('/kb/:slug/a/:path/feedback',(req,res)=>{
+  const c=_kbCtx(req,res);if(!c)return;
+  const ip=_clientIp(req);
+  if(_rateLimited(_kbFbHits,ip,30,3600000))return res.json({success:false});
+  const a=HelpCentre.idFromPath(req.params.path,c.articles);
+  if(!a)return res.json({success:false});
+  const key=c.slug+'|'+a.id+'|'+ip;if(_kbFbSeen.has(key))return res.json({success:true});
+  const v=String((req.body||{}).helpful||'');if(v!=='yes'&&v!=='no')return res.json({success:false});
+  _kbFbSeen.add(key);
+  const d=readBrandDB(c.slug);const x=(d.knowledgeBase||[]).find(k=>k.id===a.id);
+  if(x&&HelpCentre.applyFeedback(x,v))writeBrandDB(c.slug,d);
+  res.json({success:true});
+});
+// Article suggestions while a customer writes a ticket in the portal ("these articles may answer it").
+app.get('/api/kb/:slug/suggest',(req,res)=>{
+  const slug=String(req.params.slug||'');
+  try{_assertSlug(slug);}catch(e){return res.json({success:true,articles:[]});}
+  const brand=(readOwner().brands||[]).find(b=>b.slug===slug);
+  if(!brand||brand.status!=='active')return res.json({success:true,articles:[]});
+  const db=readBrandDB(slug);
+  if(!resolveFeatureFlags(brand,db.featureFlags||{}).KNOWLEDGE_BASE_ENABLED)return res.json({success:true,articles:[]});
+  const list=HelpCentre.searchArticles(HelpCentre.publishedArticles(db),String(req.query.q||'').slice(0,200),4);
+  res.json({success:true,articles:list.map(a=>({title:a.title,excerpt:HelpCentre.excerpt(a,120),url:'/kb/'+encodeURIComponent(slug)+'/a/'+HelpCentre.articlePath(a)}))});
+});
+
 app.get('/roadmap/:slug',(req,res)=>{
   const owner=readOwner();const brand=(owner.brands||[]).find(b=>b.slug===req.params.slug)||{};
   if(brand.status!=='active')return res.status(404).send('Not found');
@@ -7466,9 +7577,11 @@ app.post('/portal/:slug/login',(req,res)=>{
   }
   const key=slug+'_'+email.toLowerCase();
   const rec=(db.portalOtps||{})[key];
-  if(!rec||rec.code!==otp||rec.expiresAt<Date.now())return res.json({success:false,error:'Invalid or expired code'});
+  // A code dies after 5 wrong guesses (and a good sign-in no longer resets the per-address limit, which let anyone
+  // keep guessing by signing in to their own portal account in between).
+  if(rec&&rec.code!==String(otp)){rec.tries=(rec.tries||0)+1;if(rec.tries>=5)delete db.portalOtps[key];writeBrandDB(slug,db);return res.json({success:false,error:rec.tries>=5?'Too many wrong codes. Ask for a new code.':'Invalid or expired code'});}
+  if(!rec||rec.expiresAt<Date.now())return res.json({success:false,error:'Invalid or expired code'});
   delete db.portalOtps[key];
-  clearRateLimit('portal_'+(req.ip||'unknown'));
   const token=generateId('PTK');
   db.portalSessions=db.portalSessions||[];
   db.portalSessions.push({token,email:email.toLowerCase(),slug,createdAt:Date.now(),expiresAt:Date.now()+PORTAL_SESSION_MS});
