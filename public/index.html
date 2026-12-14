@@ -730,5 +730,20 @@
 
   <!-- Toast Container v2 -->
   <div id="toastContainer"></div>
+
+  <!-- TinyShelf directory badge. Must stay in this static HTML (crawlers do not run the app's JS), unchanged,
+       with no rel attribute. Shown on the sign-in screen only; hidden once the app replaces it. -->
+  <style>
+    #tinyshelf-badge{position:fixed;right:20px;bottom:16px;z-index:10000;line-height:0;}
+    #tinyshelf-badge img{display:block;width:140px;height:auto;}
+    body:not(:has(#login-screen)) #tinyshelf-badge{display:none;}
+    @media(max-width:768px){#tinyshelf-badge{right:50%;transform:translateX(50%);bottom:8px;}#tinyshelf-badge img{width:120px;}}
+  </style>
+  <div id="tinyshelf-badge">
+<a href="https://www.tinyshelf.co/?ref=app.resolvogroup.com" title="Featured on TinyShelf">
+  <img src="https://www.tinyshelf.co/badge/tinyshelf-badge-dark-f4d1216a.svg"
+       alt="Featured on TinyShelf" width="216" height="64"/>
+</a>
+  </div>
 </body>
 </html>
